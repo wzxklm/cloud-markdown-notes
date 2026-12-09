@@ -1,0 +1,76 @@
+name: Publish Notes CLI to npm
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag (e.g. v0.4.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-notes-cli
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify package identity
+        run: |
+          node -e 'const p=require("./packages/cli/package.json"); if (p.name!=="cloud-markdown-notes" || "v"+p.version!==process.env.RELEASE_TAG) throw Error("CLI package does not match the release tag")'
+
+      - name: Build and pack the CLI
+        run: |
+          npm ci
+          npm run build:cli
+          cd packages/cli
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+
+      - name: Check published package
+        id: registry
+        run: |
+          version="${RELEASE_TAG#v}"
+          status=$(curl --silent --show-error --retry 3 --output "$RUNNER_TEMP/registry.json" --write-out '%{http_code}' "https://registry.npmjs.org/cloud-markdown-notes/$version")
+          case "$status" in
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            200)
+              node - "$RUNNER_TEMP/registry.json" "$RUNNER_TEMP/cloud-markdown-notes-$version.tgz" <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const [metadata, archive] = process.argv.slice(2);
+          const expected = JSON.parse(fs.readFileSync(metadata)).dist.integrity;
+          const actual = 'sha512-' + crypto.createHash('sha512').update(fs.readFileSync(archive)).digest('base64');
+          if (actual !== expected) throw Error('Published bytes differ from this tag');
+          console.log('Identical package is already published.');
+          NODE
+              ;;
+            *) echo "Registry returned HTTP $status" >&2; exit 1 ;;
+          esac
+
+      - name: Publish to npm
+        if: steps.registry.outputs.publish == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish "$RUNNER_TEMP/cloud-markdown-notes-${RELEASE_TAG#v}.tgz" --access public --tag latest --ignore-scripts

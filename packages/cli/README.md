@@ -54,3 +54,9 @@ Commit, restore, discard, deletion, import and public sharing change user data o
 `notes help` contains the full command syntax. JSON success is wrapped in data and failure in error; version status/diff preserve non-ASCII filenames. See [server README](../../README.md) for deployment and [the skill](../../docs/skills/cloud-notes-cli/SKILL.md) for agent constraints.
 
 Use `--all` for an explicitly workspace-wide commit or discard. Writes return compact receipts by default.
+
+## Publishing
+
+Set the CLI version in `packages/cli/package.json` before pushing the matching stable release tag, such as `v0.4.0`. The **Publish Notes CLI to npm** workflow builds the tagged source and publishes the package with the npm `latest` tag. To retry, run the workflow manually and enter the existing release tag. A retry verifies the integrity of an already published version.
+
+The publish step uses the repository Actions secret `NPM_TOKEN`. Rotate it with a granular npm token that can publish `cloud-markdown-notes` non-interactively.
