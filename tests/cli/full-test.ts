@@ -433,7 +433,7 @@ async function main(): Promise<void> {
     const markdownContent =
       '# Intro\n\nAction Item with `$HOME`, `$(command)`, \'single\' and "double" quotes.\n\n```bash\necho \\"$HOME\\"\n```\nclosing\n';
     const created = await runJson<{ data: { note: { path: string; content: string } } }>(
-      ["note", "create", "/notes/a.md"],
+      ["note", "create", "/notes/a.md", "--return-content"],
       { configPath: userConfigPath, input: markdownContent }
     );
     assertEqual(created.data.note.path, "/notes/a.md", "Created note path");
@@ -462,14 +462,18 @@ async function main(): Promise<void> {
       "Read note should preserve stdin content."
     );
     const replaced = await runJson<{ data: { note: { content: string } } }>(
-      ["note", "replace", "/notes/a.md"],
+      ["note", "replace", "/notes/a.md", "--return-content"],
       { configPath: userConfigPath, input: "# A\nAction Item\nclosing\n" }
     );
     assertEqual(replaced.data.note.content, "# A\nAction Item\nclosing\n", "Replaced note content");
     const grepForEdit = await runJson<{
-      data: { matches: { path: string; lineNumber: number }[] };
+      data: { files: { matches: { lineNumber: number }[] }[] };
     }>(["search", "grep", "Action Item"], { configPath: userConfigPath });
-    assertEqual(grepForEdit.data.matches[0]?.lineNumber, 2, "Grep should find editable line");
+    assertEqual(
+      grepForEdit.data.files[0]?.matches[0]?.lineNumber,
+      2,
+      "Grep should find editable line"
+    );
     const readForEdit = await runJson<{ data: { note: { content: string } } }>(
       ["search", "read", "/notes/a.md", "--offset", "1", "--limit", "3"],
       { configPath: userConfigPath }
@@ -479,7 +483,7 @@ async function main(): Promise<void> {
       "Read slice should include target."
     );
     const edited = await runJson<{ data: { note: { content: string } } }>(
-      ["note", "edit", "/notes/a.md", "--from-line", "2", "--to-line", "2"],
+      ["note", "edit", "/notes/a.md", "--from-line", "2", "--to-line", "2", "--return-content"],
       { configPath: userConfigPath, input: "First action\nSecond action" }
     );
     assertEqual(
@@ -488,7 +492,7 @@ async function main(): Promise<void> {
       "Edited note content"
     );
     const deletedLines = await runJson<{ data: { note: { content: string } } }>(
-      ["note", "edit", "/notes/a.md", "--from-line", "2", "--to-line", "3"],
+      ["note", "edit", "/notes/a.md", "--from-line", "2", "--to-line", "3", "--return-content"],
       { configPath: userConfigPath, input: "" }
     );
     assertEqual(deletedLines.data.note.content, "# A\nclosing\n", "Deleted note line range");
@@ -511,13 +515,13 @@ async function main(): Promise<void> {
         input: "# Stale"
       }
     );
-    assert(staleEdit.stderr.includes("EDIT_CONFLICT"), "Stale edit should fail.");
+    assert(staleEdit.stderr.includes("VERSION_INVALID"), "Stale edit should fail.");
     await runJson(["note", "replace", "/notes/a.md"], {
       configPath: userConfigPath,
       input: "# A\nAction Item\nclosing\n"
     });
     const stdinCreated = await runJson<{ data: { note: { path: string; content: string } } }>(
-      ["note", "create", "/notes/from-stdin.md"],
+      ["note", "create", "/notes/from-stdin.md", "--return-content"],
       { configPath: userConfigPath, input: "# A\nAction Item\nclosing\n" }
     );
     assertEqual(
@@ -534,7 +538,7 @@ async function main(): Promise<void> {
         input: "# Stale\n"
       }
     );
-    assert(staleReplace.stderr.includes("EDIT_CONFLICT"), "Stale replace should fail.");
+    assert(staleReplace.stderr.includes("VERSION_INVALID"), "Stale replace should fail.");
     await runJson(["note", "create", "/notes/temp.md"], {
       configPath: userConfigPath,
       input: "temporary\n"
@@ -601,7 +605,7 @@ async function main(): Promise<void> {
       unicodeStatus.data.changes.some((change) => change.path === "/notes/开发习惯.md"),
       "Status should preserve non-ASCII note paths."
     );
-    const diff = await runJson<{ data: { diff: string } }>(["diff"], {
+    const diff = await runJson<{ data: { diff: string } }>(["diff", "--format", "patch"], {
       configPath: userConfigPath
     });
     assert(diff.data.diff.includes("+# A"), "Diff should include added note.");
@@ -618,7 +622,7 @@ async function main(): Promise<void> {
       "Commit without message should fail."
     );
     const commitResult = await runJson<{ data: { commit: { sha: string; message: string } } }>(
-      ["commit", "-m", "cli full initial"],
+      ["commit", "--all", "-m", "cli full initial"],
       { configPath: userConfigPath }
     );
     firstCommitSha = commitResult.data.commit.sha;
@@ -629,7 +633,7 @@ async function main(): Promise<void> {
     assertEqual(history.data.commits[0]?.message, "cli full initial", "Latest history message");
     const show = await runJson<{
       data: { show: { commit: { sha: string; message: string }; diff: string } };
-    }>(["show", firstCommitSha], {
+    }>(["show", firstCommitSha, "--format", "patch"], {
       configPath: userConfigPath
     });
     assertEqual(show.data.show.commit.sha, firstCommitSha, "Show commit sha");
@@ -639,7 +643,7 @@ async function main(): Promise<void> {
       show.data.show.diff.includes("notes/开发习惯.md"),
       "Show diff should preserve non-ASCII note paths."
     );
-    const humanShow = await runNotes(["show", firstCommitSha], {
+    const humanShow = await runNotes(["show", firstCommitSha, "--format", "patch"], {
       configPath: userConfigPath
     });
     assert(humanShow.stdout.includes(`commit ${firstCommitSha}`), "Human show should include sha.");
@@ -649,7 +653,7 @@ async function main(): Promise<void> {
       expectFailure: true
     });
     assert(invalidShowSha.stderr.includes("VALIDATION_ERROR"), "Invalid show sha should fail.");
-    const emptyCommit = await runNotes(["commit", "-m", "empty", "--json"], {
+    const emptyCommit = await runNotes(["commit", "--all", "-m", "empty", "--json"], {
       configPath: userConfigPath,
       expectFailure: true
     });
@@ -669,11 +673,11 @@ async function main(): Promise<void> {
       configPath: userConfigPath,
       input: "# Draft\nAction Item\nclosing\n"
     });
-    const draftDiff = await runJson<{ data: { diff: string } }>(["diff"], {
+    const draftDiff = await runJson<{ data: { diff: string } }>(["diff", "--format", "patch"], {
       configPath: userConfigPath
     });
     assert(draftDiff.data.diff.includes("+# Draft"), "Draft diff should include new heading.");
-    await runJson(["discard"], { configPath: userConfigPath });
+    await runJson(["discard", "--all"], { configPath: userConfigPath });
     const afterDiscard = await runJson<{ data: { note: { content: string } } }>(
       ["note", "read", "/notes/a.md"],
       {
@@ -690,7 +694,7 @@ async function main(): Promise<void> {
       input: "# Second\nAction Item\nclosing\n"
     });
     await runJson(["folder", "rm", "/notes/archive"], { configPath: userConfigPath });
-    await runJson(["commit", "-m", "cli full second"], { configPath: userConfigPath });
+    await runJson(["commit", "--all", "-m", "cli full second"], { configPath: userConfigPath });
     const restored = await runJson<{ data: { restored: { path: string; type: string } } }>(
       ["restore", "--commit", firstCommitSha, "--path", "/notes/a.md", "--type", "file"],
       { configPath: userConfigPath }
@@ -713,7 +717,7 @@ async function main(): Promise<void> {
       }
     );
     assert(mismatchedRestore.stderr.includes("PATH_INVALID"), "Wrong restore type should fail.");
-    await runJson(["discard"], { configPath: userConfigPath });
+    await runJson(["discard", "--all"], { configPath: userConfigPath });
     await runJson(["restore", "--commit", firstCommitSha, "--path", "/notes", "--type", "folder"], {
       configPath: userConfigPath
     });
@@ -735,16 +739,16 @@ async function main(): Promise<void> {
       glob.data.matches.some((match) => match.path === "/notes/a.md"),
       "Glob should find /notes/a.md."
     );
-    const grep = await runJson<{ data: { matches: { path: string; line: string }[] } }>(
+    const grep = await runJson<{ data: { files: { matches: { line: string }[] }[] } }>(
       ["search", "grep", "action item", "--ignore-case", "--glob", "notes/**/*.md"],
       { configPath: userConfigPath }
     );
-    assertEqual(grep.data.matches[0]?.line, "Action Item", "Grep match line");
-    const regex = await runJson<{ data: { matches: { path: string; line: string }[] } }>(
+    assertEqual(grep.data.files[0]?.matches[0]?.line, "Action Item", "Grep match line");
+    const regex = await runJson<{ data: { totalMatches: number } }>(
       ["search", "grep", "Action\\s+Item", "--regex"],
       { configPath: userConfigPath }
     );
-    assertEqual(regex.data.matches.length, 1, "Regex grep match count");
+    assertEqual(regex.data.totalMatches, 1, "Regex grep match count");
     const invalidRegex = await runNotes(["search", "grep", "[", "--regex", "--json"], {
       configPath: userConfigPath,
       expectFailure: true
@@ -844,7 +848,9 @@ async function main(): Promise<void> {
       uncommittedPublish.stderr.includes("NOTE_NOT_COMMITTED"),
       "Uncommitted publish should fail."
     );
-    await runJson(["commit", "-m", "cli full publishable"], { configPath: userConfigPath });
+    await runJson(["commit", "--all", "-m", "cli full publishable"], {
+      configPath: userConfigPath
+    });
     const published = await runJson<{ data: { share: Share } }>(
       ["share", "publish", "/public.md"],
       {
@@ -877,6 +883,80 @@ async function main(): Promise<void> {
     assertEqual(missingShare.status, 404, "Unpublished share status");
   });
 
+  await step("scoped edits and version receipts", async () => {
+    const options = { configPath: userConfigPath };
+    const target = "/notes/scope.md",
+      other = "/unrelated.md";
+    type Receipt = {
+      data: { note: { fileVersion: string; replacementCount?: number; content?: string } };
+    };
+    const created = await runJson<Receipt>(["note", "create", target], {
+      ...options,
+      input: "target target"
+    });
+    assert(created.data.note.content === undefined, "Compact receipt omits note content");
+    await runJson(["note", "create", other], { ...options, input: "target" });
+    const found = await runJson<{
+      data: { filesScanned: number; files: { path: string; fileVersion: string }[] };
+    }>(["search", "grep", "target", "--glob", target], options);
+    assertEqual(found.data.filesScanned, 1, "Scanned only selected note");
+    const changed = await runJson<Receipt>(
+      [
+        "note",
+        "replace-text",
+        target,
+        "--if-match",
+        found.data.files[0].fileVersion,
+        "--old",
+        "target",
+        "--replace-all"
+      ],
+      { ...options, input: "replacement" }
+    );
+    assertEqual(changed.data.note.replacementCount, 2, "Literal replacements");
+    const batch = await runJson<Receipt>(
+      [
+        "note",
+        "edit",
+        target,
+        "--batch",
+        "--return-content",
+        "--if-match",
+        changed.data.note.fileVersion
+      ],
+      {
+        ...options,
+        input: JSON.stringify([
+          { insertAfter: 0, content: "title" },
+          { append: true, content: "end" }
+        ])
+      }
+    );
+    assertEqual(
+      batch.data.note.content,
+      "title\nreplacement replacement\nend",
+      "Batch coordinates"
+    );
+    const committed = await runJson<{ data: { files: string[]; remainingChanges: number } }>(
+      ["commit", target, "--if-match", batch.data.note.fileVersion, "-m", "Scoped CLI commit"],
+      options
+    );
+    assertEqual(committed.data.files.join(), target, "Only target committed");
+    assert(committed.data.remainingChanges > 0, "Unrelated draft stays pending");
+    const preview = await runJson<{ data: { paths: string[] } }>(
+      ["discard", other, "--dry-run"],
+      options
+    );
+    assertEqual(preview.data.paths.join(), other, "Discard preview");
+    const typo = await runNotes(["discard", "--all", "--dryrun", "true", "--json"], {
+      ...options,
+      expectFailure: true
+    });
+    assert(
+      typo.stderr.includes("Unknown option"),
+      "Unknown discard flags fail before any mutation"
+    );
+  });
   await rm(workRoot, { recursive: true, force: true });
   process.stdout.write(`[cli-full] passed for ${username}\n`);
 }

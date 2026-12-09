@@ -35,7 +35,12 @@ export class WorkspaceError extends Error {
   code: ErrorCode;
   statusCode: number;
 
-  constructor(code: ErrorCode, message: string, statusCode = 400) {
+  constructor(
+    code: ErrorCode,
+    message: string,
+    statusCode = 400,
+    readonly details?: Record<string, unknown>
+  ) {
     super(message);
     this.name = "WorkspaceError";
     this.code = code;
@@ -322,13 +327,41 @@ export async function readMergedFolderEntries(
   return [...entriesByPath.values()].sort(compareWorkspaceEntries);
 }
 
-export async function readWorkspaceTree(userWorkspacePath: string): Promise<WorkspaceTreeEntry> {
+export async function readWorkspaceTree(
+  userWorkspacePath: string,
+  root = "/",
+  depth = Infinity
+): Promise<WorkspaceTreeEntry> {
   return {
-    name: "",
-    path: "/",
+    name: root === "/" ? "" : getApiPathName(root),
+    path: root,
     type: "folder",
-    children: await readTreeChildren(userWorkspacePath, "/")
+    children: await readTreeChildren(userWorkspacePath, root, depth)
   };
+}
+
+export function splitContentLines(content: string): string[] {
+  if (!content) {
+    return [];
+  }
+
+  const withoutFinalLineEnding = content.endsWith("\n") ? content.slice(0, -1) : content;
+  return withoutFinalLineEnding.split(/\r?\n/);
+}
+
+// Keep line fingerprints so a stale client can recover without retaining draft text.
+export async function rememberVersion(workspace: string, apiPath: string, content: string) {
+  const version = getFileVersion(content);
+  const dir = path.join(workspace, ".git", "notes-versions", getFileVersion(apiPath));
+  const destination = path.join(dir, version);
+  if (await pathExists(destination)) return version;
+  await mkdir(dir, { recursive: true });
+  const tmp = destination + ".tmp";
+  await writeFile(tmp, JSON.stringify(splitContentLines(content).map(getFileVersion)), {
+    mode: 0o600
+  });
+  await rename(tmp, destination);
+  return version;
 }
 
 export function getFileVersion(content: string): string {
@@ -479,8 +512,10 @@ function compareWorkspaceEntries(left: WorkspaceEntry, right: WorkspaceEntry): n
 
 async function readTreeChildren(
   userWorkspacePath: string,
-  apiPath: string
+  apiPath: string,
+  depth: number
 ): Promise<WorkspaceTreeEntry[]> {
+  if (depth === 0) return [];
   const entries = await readMergedFolderEntries(userWorkspacePath, apiPath);
 
   return Promise.all(
@@ -491,7 +526,7 @@ async function readTreeChildren(
 
       return {
         ...entry,
-        children: await readTreeChildren(userWorkspacePath, entry.path)
+        children: await readTreeChildren(userWorkspacePath, entry.path, depth - 1)
       };
     })
   );

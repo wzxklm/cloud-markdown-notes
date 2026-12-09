@@ -105,7 +105,19 @@ type Share = {
 };
 
 const defaultApiUrl = "http://localhost:8080";
-const booleanFlags = new Set(["dry-run", "regex", "ignore-case", "json"]);
+const booleanFlags = new Set([
+  "upload",
+  "full",
+  "append",
+  "replace-all",
+  "batch",
+  "all",
+  "return-content",
+  "dry-run",
+  "regex",
+  "ignore-case",
+  "json"
+]);
 const shortFlagAliases: Record<string, string> = {
   m: "message",
   o: "output"
@@ -259,6 +271,8 @@ function parseCommandArgs(args: string[]): ParsedCommandArgs {
         continue;
       }
 
+      if (booleanFlags.has(rawName) && inlineValue !== undefined)
+        throw new Error("--" + rawName + " takes no value.");
       if (inlineValue !== undefined) {
         flags[rawName] = inlineValue;
       } else if (booleanFlags.has(rawName)) {
@@ -302,27 +316,32 @@ function printHelp(io: CliIo): void {
   notes folder mkdir <path>
   notes folder ls [path]
   notes folder mv <from> <to>
-  notes folder rm <path>
-  notes tree
+  notes folder rm <path> [--dry-run]
+  notes tree [path] [--depth n]
   notes note create <path> < content.md
-  notes note read <path>
+  notes note read <path> [--offset n] [--limit n | --full]
   notes note replace <path> < content.md
   notes note edit <path> --from-line n --to-line n < replacement.md
-  notes note mv <from> <to>
-  notes note rm <path>
-  notes status
-  notes diff
-  notes commit -m "message"
-  notes history
-  notes show <sha>
-  notes discard
-  notes restore --commit <sha> --path <path> [--type file|folder]
+  notes note edit <path> --if-match <version> <--batch | --insert-after n | --append> < input
+  notes note replace-text <path> --if-match <version> --old <text> [--replace-all] < replacement
+  notes note revert <path>
+  notes note mv <from> <to> [--if-match <version>]
+  notes note rm <path> [--if-match <version>]
+  notes status [paths...]
+  notes diff [paths...] [--format stat|names|patch] [--max-bytes n]
+  notes commit <paths... | --all> -m "message"
+  notes history [path] [--limit n] [--cursor sha]
+  notes show <sha> [paths...] [--format stat|names|patch] [--max-bytes n]
+  notes discard <paths... | --all> [--dry-run]
+  notes restore --commit <sha> --path <path> [--type note|folder] [--dry-run]
   notes search glob <pattern>
-  notes search grep <pattern> [--regex] [--ignore-case] [--glob pattern]
+  notes search grep <pattern> [--regex] [--ignore-case] [--glob pattern] [--limit n] [--max-per-file n]
   notes search read <path> [--offset n] [--limit n]
-  notes import file.zip [--dry-run]
-  notes export -o notes.zip
-  notes share publish <path>
+  notes import file.zip [--dry-run | --upload]
+  notes import --plan-id <id>
+  notes export -o notes.zip [--path /folder]
+  notes share publish <path> [-m message]
+  notes share update <share-id>
   notes share unpublish <share-id>
   notes share list
 
@@ -331,6 +350,7 @@ Global options:
   --api-url <url>
   --token <token>
 
+Add --return-content to note create, replace or edit for a full JSON write response.
 Markdown content for note create, replace, and edit is read from stdin.`);
 }
 
@@ -339,7 +359,7 @@ async function apiRequest<T>(
   pathname: string,
   requestOptions: {
     method?: string;
-    query?: Record<string, string | number | undefined>;
+    query?: Record<string, string | number | string[] | undefined>;
     body?: unknown;
     rawBody?: BodyInit;
     headers?: Record<string, string>;
@@ -348,7 +368,9 @@ async function apiRequest<T>(
 ): Promise<T> {
   const url = new URL(pathname, options.apiUrl);
   for (const [key, value] of Object.entries(requestOptions.query ?? {})) {
-    if (value !== undefined) {
+    if (Array.isArray(value)) {
+      for (const item of value) url.searchParams.append(key, item);
+    } else if (value !== undefined) {
       url.searchParams.set(key, String(value));
     }
   }
@@ -472,8 +494,11 @@ async function executeCommand(
   }
 
   if (scope === "tree") {
-    assertNoAction(command, action);
-    const result = await apiRequest<ApiSuccess<{ tree: TreeNode }>>(options, "/api/tree");
+    const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, ["depth"]);
+    const result = await apiRequest<ApiSuccess<{ tree: TreeNode }>>(options, "/api/tree", {
+      query: { path: parsed.positionals[0], depth: numberFlag(parsed, "depth") }
+    });
     return {
       raw: result,
       human: formatTree(result.data.tree)
@@ -485,10 +510,12 @@ async function executeCommand(
   }
 
   if (scope === "status") {
-    assertNoAction(command, action);
+    const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, []);
     const result = await apiRequest<ApiSuccess<{ changes: GitChange[] }>>(
       options,
-      "/api/version/status"
+      "/api/version/status",
+      { query: { paths: parsed.positionals } }
     );
     return {
       raw: result,
@@ -504,8 +531,15 @@ async function executeCommand(
   }
 
   if (scope === "diff") {
-    assertNoAction(command, action);
-    const result = await apiRequest<ApiSuccess<{ diff: string }>>(options, "/api/version/diff");
+    const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, ["format", "max-bytes"]);
+    const result = await apiRequest<ApiSuccess<{ diff: string }>>(options, "/api/version/diff", {
+      query: {
+        paths: parsed.positionals,
+        format: stringFlag(parsed, "format"),
+        maxBytes: numberFlag(parsed, "max-bytes")
+      }
+    });
     return {
       raw: result,
       human: result.data.diff || "No diff"
@@ -514,14 +548,26 @@ async function executeCommand(
 
   if (scope === "commit") {
     const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
-    const message = stringFlag(parsed, "message") ?? parsed.positionals.join(" ");
+    assertAllowedFlags(parsed, ["message", "all", "if-match"]);
+    const version = stringFlag(parsed, "if-match");
+    if (version && parsed.positionals.length !== 1)
+      throw new Error("--if-match requires exactly one path.");
+    const message = stringFlag(parsed, "message");
     requireString(message, "Commit message is required.");
     const result = await apiRequest<ApiSuccess<{ commit: { sha: string; message: string } }>>(
       options,
       "/api/version/commit",
       {
         method: "POST",
-        body: { message }
+        body: {
+          message,
+          paths: version
+            ? [{ path: parsed.positionals[0], fileVersion: version }]
+            : parsed.positionals.length
+              ? parsed.positionals
+              : undefined,
+          all: parsed.flags.all
+        }
       }
     );
     return {
@@ -531,10 +577,18 @@ async function executeCommand(
   }
 
   if (scope === "history") {
-    assertNoAction(command, action);
+    const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, ["limit", "cursor"]);
     const result = await apiRequest<ApiSuccess<{ commits: Commit[] }>>(
       options,
-      "/api/version/history"
+      "/api/version/history",
+      {
+        query: {
+          path: parsed.positionals[0],
+          limit: numberFlag(parsed, "limit"),
+          cursor: stringFlag(parsed, "cursor")
+        }
+      }
     );
     return {
       raw: result,
@@ -549,6 +603,7 @@ async function executeCommand(
 
   if (scope === "show") {
     const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, ["commit", "commitSha", "format", "max-bytes"]);
     const commitSha =
       parsed.positionals[0] ?? stringFlag(parsed, "commit") ?? stringFlag(parsed, "commitSha");
     requireString(commitSha, "Commit sha is required.");
@@ -556,7 +611,12 @@ async function executeCommand(
       options,
       "/api/version/show",
       {
-        query: { commit: commitSha }
+        query: {
+          commit: commitSha,
+          paths: parsed.positionals.slice(1),
+          format: stringFlag(parsed, "format"),
+          maxBytes: numberFlag(parsed, "max-bytes")
+        }
       }
     );
     return {
@@ -566,18 +626,31 @@ async function executeCommand(
   }
 
   if (scope === "discard") {
-    assertNoAction(command, action);
-    const result = await apiRequest<ApiSuccess<{ ok: true }>>(options, "/api/version/discard", {
-      method: "POST"
-    });
+    const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, ["all", "dry-run"]);
+    const result = await apiRequest<ApiSuccess<{ ok: true; paths: string[] }>>(
+      options,
+      "/api/version/discard",
+      {
+        method: "POST",
+        body: {
+          paths: parsed.positionals.length ? parsed.positionals : undefined,
+          all: parsed.flags.all,
+          dryRun: parsed.flags["dry-run"]
+        }
+      }
+    );
     return {
       raw: result,
-      human: "Discarded uncommitted changes"
+      human: parsed.flags["dry-run"]
+        ? result.data.paths.join("\n")
+        : "Discarded uncommitted changes"
     };
   }
 
   if (scope === "restore") {
     const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+    assertAllowedFlags(parsed, ["commit", "commitSha", "path", "type", "dry-run"]);
     const commitSha = stringFlag(parsed, "commit") ?? stringFlag(parsed, "commitSha");
     const restorePath = stringFlag(parsed, "path");
     requireString(commitSha, "--commit is required.");
@@ -588,6 +661,7 @@ async function executeCommand(
       {
         method: "POST",
         body: {
+          dryRun: parsed.flags["dry-run"] === true,
           commitSha,
           path: restorePath,
           type: stringFlag(parsed, "type")
@@ -596,7 +670,9 @@ async function executeCommand(
     );
     return {
       raw: result,
-      human: `Restored ${result.data.restored.type} ${result.data.restored.path}`
+      human: parsed.flags["dry-run"]
+        ? JSON.stringify(result.data)
+        : `Restored ${result.data.restored.type} ${result.data.restored.path}`
     };
   }
 
@@ -625,6 +701,7 @@ async function handleConfigCommand(
   options: CliOptions
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs(rest);
+  assertAllowedFlags(parsed, action === "set-api-url" ? ["api-url", "apiUrl"] : []);
 
   if (action === "get") {
     return {
@@ -678,6 +755,10 @@ async function handleAuthCommand(
   options: CliOptions
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs(rest);
+  assertAllowedFlags(
+    parsed,
+    ["login", "register"].includes(action ?? "") ? ["username", "password"] : []
+  );
 
   if (action === "register") {
     const username = stringFlag(parsed, "username") ?? parsed.positionals[0];
@@ -760,6 +841,7 @@ async function handleAdminCommand(
   rest: string[],
   options: CliOptions
 ): Promise<CommandResult> {
+  assertAllowedFlags(parseCommandArgs(rest), []);
   if (action === "pending-users") {
     const result = await apiRequest<ApiSuccess<{ users: PublicUser[] }>>(
       options,
@@ -800,6 +882,7 @@ async function handleFolderCommand(
   options: CliOptions
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs(rest);
+  assertAllowedFlags(parsed, action === "rm" ? ["dry-run"] : []);
 
   if (action === "mkdir") {
     const folderPath = parsed.positionals[0];
@@ -855,11 +938,11 @@ async function handleFolderCommand(
     requireString(folderPath, "Folder path is required.");
     const result = await apiRequest<ApiSuccess<{ ok: true }>>(options, "/api/folders", {
       method: "DELETE",
-      query: { path: folderPath }
+      query: { path: folderPath, dryRun: parsed.flags["dry-run"] === true ? "true" : undefined }
     });
     return {
       raw: result,
-      human: `Deleted folder ${folderPath}`
+      human: parsed.flags["dry-run"] ? JSON.stringify(result.data) : `Deleted folder ${folderPath}`
     };
   }
 
@@ -877,11 +960,11 @@ async function handleNoteCommand(
   if (action === "create") {
     const notePath = parsed.positionals[0];
     requireString(notePath, "Note path is required.");
-    assertAllowedFlags(parsed, []);
+    assertAllowedFlags(parsed, ["return-content"]);
     const content = await readStdin();
     const result = await apiRequest<ApiSuccess<{ note: Note }>>(options, "/api/notes", {
       method: "POST",
-      body: { path: notePath, content }
+      body: { path: notePath, content, returnContent: parsed.flags["return-content"] === true }
     });
     return {
       raw: result,
@@ -890,10 +973,16 @@ async function handleNoteCommand(
   }
 
   if (action === "read") {
+    assertAllowedFlags(parsed, ["full", "offset", "limit"]);
     const notePath = parsed.positionals[0];
     requireString(notePath, "Note path is required.");
     const result = await apiRequest<ApiSuccess<{ note: Note }>>(options, "/api/notes", {
-      query: { path: notePath }
+      query: {
+        path: notePath,
+        limit: numberFlag(parsed, "limit"),
+        offset: numberFlag(parsed, "offset"),
+        full: parsed.flags.full === true ? "true" : undefined
+      }
     });
     return {
       raw: result,
@@ -901,10 +990,57 @@ async function handleNoteCommand(
     };
   }
 
+  if (action === "revert") {
+    assertAllowedFlags(parsed, []);
+    const path = parsed.positionals[0];
+    requireString(path, "Note path required.");
+    const result = await apiRequest(options, "/api/version/revert", {
+      method: "POST",
+      body: { path }
+    });
+    return { raw: result, human: "Restored " + path };
+  }
+  if (
+    action === "replace-text" ||
+    (action === "edit" &&
+      (parsed.flags.batch || parsed.flags.append || parsed.flags["insert-after"] !== undefined))
+  ) {
+    assertAllowedFlags(
+      parsed,
+      action === "replace-text"
+        ? ["old", "replace-all", "if-match", "return-content"]
+        : ["batch", "insert-after", "append", "if-match", "return-content"]
+    );
+    const path = parsed.positionals[0];
+    requireString(path, "Note path required.");
+    const ifMatch = stringFlag(parsed, "if-match");
+    requireString(ifMatch, "Supply --if-match from the reviewed note.");
+    const input = await readStdin();
+    const operation =
+      action === "replace-text"
+        ? {
+            oldText: stringFlag(parsed, "old"),
+            newText: input,
+            replaceAll: parsed.flags["replace-all"] === true
+          }
+        : parsed.flags.batch
+          ? { edits: JSON.parse(input) }
+          : {
+              insertAfter: numberFlag(parsed, "insert-after"),
+              append: parsed.flags.append,
+              content: input
+            };
+    const result = await apiRequest(options, "/api/notes", {
+      method: "PATCH",
+      query: { path },
+      body: { ...operation, ifMatch, returnContent: parsed.flags["return-content"] === true }
+    });
+    return { raw: result, human: "Edited " + path };
+  }
   if (action === "replace") {
     const notePath = parsed.positionals[0];
     requireString(notePath, "Note path is required.");
-    assertAllowedFlags(parsed, ["if-match"]);
+    assertAllowedFlags(parsed, ["return-content", "if-match"]);
     const content = await readStdin();
     const ifMatch =
       stringFlag(parsed, "if-match") ??
@@ -917,7 +1053,7 @@ async function handleNoteCommand(
     const result = await apiRequest<ApiSuccess<{ note: Note }>>(options, "/api/notes", {
       method: "PUT",
       query: { path: notePath },
-      body: { content, ifMatch }
+      body: { content, ifMatch, returnContent: parsed.flags["return-content"] === true }
     });
     return {
       raw: result,
@@ -931,7 +1067,7 @@ async function handleNoteCommand(
     if (stringFlag(parsed, "line") !== undefined) {
       throw new Error("--line is not supported for note edit. Use --from-line and --to-line.");
     }
-    assertAllowedFlags(parsed, ["from-line", "to-line", "if-match"]);
+    assertAllowedFlags(parsed, ["return-content", "from-line", "to-line", "if-match"]);
     const content = await readStdin();
     const fromLine = requiredNumberFlag(parsed, "from-line");
     const toLine = requiredNumberFlag(parsed, "to-line");
@@ -946,7 +1082,13 @@ async function handleNoteCommand(
     const result = await apiRequest<ApiSuccess<{ note: Note }>>(options, "/api/notes", {
       method: "PATCH",
       query: { path: notePath },
-      body: { ifMatch, fromLine, toLine, content }
+      body: {
+        ifMatch,
+        fromLine,
+        toLine,
+        content,
+        returnContent: parsed.flags["return-content"] === true
+      }
     });
     return {
       raw: result,
@@ -955,12 +1097,13 @@ async function handleNoteCommand(
   }
 
   if (action === "mv") {
+    assertAllowedFlags(parsed, ["if-match"]);
     const [fromPath, toPath] = parsed.positionals;
     requireString(fromPath, "Source note path is required.");
     requireString(toPath, "Target note path is required.");
     const result = await apiRequest<ApiSuccess<{ note: Note }>>(options, "/api/notes/move", {
       method: "PATCH",
-      body: { fromPath, toPath }
+      body: { fromPath, toPath, ifMatch: stringFlag(parsed, "if-match") }
     });
     return {
       raw: result,
@@ -969,11 +1112,12 @@ async function handleNoteCommand(
   }
 
   if (action === "rm") {
+    assertAllowedFlags(parsed, ["if-match"]);
     const notePath = parsed.positionals[0];
     requireString(notePath, "Note path is required.");
     const result = await apiRequest<ApiSuccess<{ ok: true }>>(options, "/api/notes", {
       method: "DELETE",
-      query: { path: notePath }
+      query: { path: notePath, ifMatch: stringFlag(parsed, "if-match") }
     });
     return {
       raw: result,
@@ -992,6 +1136,7 @@ async function handleSearchCommand(
   const parsed = parseCommandArgs(rest);
 
   if (action === "glob") {
+    assertAllowedFlags(parsed, ["pattern", "glob", "limit"]);
     const pattern =
       stringFlag(parsed, "pattern") ?? stringFlag(parsed, "glob") ?? parsed.positionals[0];
     requireString(pattern, "Glob pattern is required.");
@@ -1016,32 +1161,45 @@ async function handleSearchCommand(
   }
 
   if (action === "grep") {
+    assertAllowedFlags(parsed, [
+      "pattern",
+      "glob",
+      "context",
+      "regex",
+      "ignore-case",
+      "limit",
+      "max-per-file"
+    ]);
     const pattern = stringFlag(parsed, "pattern") ?? parsed.positionals[0];
     requireString(pattern, "Search pattern is required.");
-    const result = await apiRequest<ApiSuccess<{ matches: GrepMatch[] }>>(
-      options,
-      "/api/search/grep",
-      {
-        method: "POST",
-        body: {
-          pattern,
-          regex: parsed.flags.regex === true,
-          ignoreCase: parsed.flags["ignore-case"] === true,
-          glob: stringFlag(parsed, "glob"),
-          context: numberFlag(parsed, "context")
-        }
+    const result = await apiRequest<
+      ApiSuccess<{ files: { path: string; matches: Omit<GrepMatch, "path">[] }[] }>
+    >(options, "/api/search/grep", {
+      method: "POST",
+      body: {
+        pattern,
+        regex: parsed.flags.regex === true,
+        ignoreCase: parsed.flags["ignore-case"] === true,
+        limit: numberFlag(parsed, "limit"),
+        maxPerFile: numberFlag(parsed, "max-per-file"),
+        glob: stringFlag(parsed, "glob"),
+        context: numberFlag(parsed, "context")
       }
+    });
+    const matches = result.data.files.flatMap((f) =>
+      f.matches.map((m) => ({ ...m, path: f.path }))
     );
     return {
       raw: result,
       human:
-        result.data.matches.length === 0
+        matches.length === 0
           ? "No matches"
-          : result.data.matches.map((match) => `${match.path}:${match.lineNumber}: ${match.line}`)
+          : matches.map((match) => `${match.path}:${match.lineNumber}: ${match.line}`)
     };
   }
 
   if (action === "read") {
+    assertAllowedFlags(parsed, ["path", "offset", "limit"]);
     const notePath = parsed.positionals[0] ?? stringFlag(parsed, "path");
     requireString(notePath, "Note path is required.");
     const result = await apiRequest<ApiSuccess<{ note: Note & { lines: unknown[] } }>>(
@@ -1070,13 +1228,19 @@ async function handleImportCommand(
   options: CliOptions
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+  assertAllowedFlags(parsed, ["dry-run", "upload", "plan-id"]);
+  const planId = stringFlag(parsed, "plan-id");
+  if (planId) {
+    const result = await apiRequest(options, "/api/import", { method: "POST", body: { planId } });
+    return { raw: result, human: "Imported zip archive" };
+  }
   const archivePath = parsed.positionals[0];
   requireString(archivePath, "Zip file path is required.");
   const archive = await readFile(archivePath);
   const dryRun = parsed.flags["dry-run"] === true;
   const result = await apiRequest<ApiSuccess<unknown>>(
     options,
-    dryRun ? "/api/import/dry-run" : "/api/import",
+    parsed.flags.upload ? "/api/import/upload" : dryRun ? "/api/import/dry-run" : "/api/import",
     {
       method: "POST",
       rawBody: new Uint8Array(archive),
@@ -1087,7 +1251,7 @@ async function handleImportCommand(
   );
   return {
     raw: result,
-    human: dryRun ? "Import dry-run complete" : "Imported zip archive"
+    human: dryRun || parsed.flags.upload ? JSON.stringify(result.data) : "Imported zip archive"
   };
 }
 
@@ -1097,9 +1261,15 @@ async function handleExportCommand(
   options: CliOptions
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs([action, ...rest].filter(isDefinedString));
+  assertAllowedFlags(parsed, ["output", "path"]);
   const outputPath = stringFlag(parsed, "output") ?? parsed.positionals[0];
   requireString(outputPath, "Output path is required.");
-  await downloadFile(options, "/api/export.zip", outputPath);
+  const selected = stringFlag(parsed, "path");
+  await downloadFile(
+    options,
+    "/api/export.zip" + (selected ? "?path=" + encodeURIComponent(selected) : ""),
+    outputPath
+  );
   return {
     raw: {
       data: {
@@ -1116,13 +1286,25 @@ async function handleShareCommand(
   options: CliOptions
 ): Promise<CommandResult> {
   const parsed = parseCommandArgs(rest);
+  assertAllowedFlags(parsed, action === "publish" ? ["message"] : []);
 
+  if (action === "update") {
+    const id = parsed.positionals[0];
+    requireString(id, "Share ID required.");
+    const result = await apiRequest(options, "/api/shares/" + encodeURIComponent(id) + "/update", {
+      method: "POST"
+    });
+    return { raw: result, human: "Updated " + id };
+  }
   if (action === "publish") {
     const notePath = parsed.positionals[0];
     requireString(notePath, "Note path is required.");
     const result = await apiRequest<ApiSuccess<{ share: Share }>>(options, "/api/shares", {
       method: "POST",
-      body: { path: notePath }
+      body: {
+        path: notePath,
+        commit: parsed.flags.message ? { message: stringFlag(parsed, "message") } : undefined
+      }
     });
     return {
       raw: result,
@@ -1261,7 +1443,7 @@ function assertNoAction(command: string[], action: string | undefined): void {
 
 function printResult(result: CommandResult, options: CliOptions, io: CliIo): void {
   if (options.json) {
-    io.stdout(JSON.stringify(result.raw, null, 2));
+    io.stdout(JSON.stringify(result.raw));
     return;
   }
 
@@ -1284,7 +1466,7 @@ function printCliError(error: unknown, json: boolean, io: CliIo): void {
               message: error instanceof Error ? error.message : "Unknown CLI error."
             }
           };
-    io.stderr(JSON.stringify(body, null, 2));
+    io.stderr(JSON.stringify(body));
     return;
   }
 

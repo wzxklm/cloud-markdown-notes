@@ -281,7 +281,7 @@ async function commit(token: string, message: string): Promise<Commit> {
   const response = await apiJson<ApiSuccess<{ commit: Commit }>>("version/commit", {
     method: "POST",
     token,
-    body: { message }
+    body: { message, all: true }
   });
   assert(/^[0-9a-f]{40}$/.test(response.data.commit.sha), "Commit sha should be a full git sha.");
   return response.data.commit;
@@ -471,15 +471,16 @@ async function main(): Promise<void> {
     const conflict = await apiJson<ApiErrorBody>("notes?path=%2Fnotes%2Fa.md", {
       method: "PUT",
       token: userToken,
-      expectedStatus: 409,
+      expectedStatus: 400,
       body: { content: "# Conflict\n", ifMatch: "stale-version" }
     });
-    assertErrorCode(conflict, "EDIT_CONFLICT");
+    assertErrorCode(conflict, "VERSION_INVALID");
     const replaced = await apiJson<ApiSuccess<{ note: Note }>>("notes?path=%2Fnotes%2Fa.md", {
       method: "PUT",
       token: userToken,
       body: {
         content: "# A\nAction Item\nclosing\n",
+        returnContent: true,
         ifMatch: created.data.note.fileVersion
       }
     });
@@ -488,6 +489,7 @@ async function main(): Promise<void> {
       method: "PATCH",
       token: userToken,
       body: {
+        returnContent: true,
         ifMatch: replaced.data.note.fileVersion,
         fromLine: 2,
         toLine: 2,
@@ -503,6 +505,7 @@ async function main(): Promise<void> {
       method: "PATCH",
       token: userToken,
       body: {
+        returnContent: true,
         ifMatch: edited.data.note.fileVersion,
         fromLine: 2,
         toLine: 3,
@@ -513,10 +516,10 @@ async function main(): Promise<void> {
     const editConflict = await apiJson<ApiErrorBody>("notes?path=%2Fnotes%2Fa.md", {
       method: "PATCH",
       token: userToken,
-      expectedStatus: 409,
+      expectedStatus: 400,
       body: { ifMatch: "stale-version", fromLine: 1, toLine: 1, content: "# Stale" }
     });
-    assertErrorCode(editConflict, "EDIT_CONFLICT");
+    assertErrorCode(editConflict, "VERSION_INVALID");
     const invalidEditRange = await apiJson<ApiErrorBody>("notes?path=%2Fnotes%2Fa.md", {
       method: "PATCH",
       token: userToken,
@@ -665,7 +668,9 @@ async function main(): Promise<void> {
       unicodeStatus.data.changes.some((change) => change.path === "/notes/开发习惯.md"),
       "Status should preserve non-ASCII note paths."
     );
-    const diff = await apiJson<ApiSuccess<{ diff: string }>>("version/diff", { token: userToken });
+    const diff = await apiJson<ApiSuccess<{ diff: string }>>("version/diff?format=patch", {
+      token: userToken
+    });
     assert(diff.data.diff.includes("+# A"), "Diff should include note content.");
     assert(
       diff.data.diff.includes("notes/开发习惯.md"),
@@ -698,7 +703,7 @@ async function main(): Promise<void> {
       method: "POST",
       token: userToken,
       expectedStatus: 409,
-      body: { message: "empty" }
+      body: { message: "empty", all: true }
     });
     assertErrorCode(noChanges, "NO_CHANGES_TO_COMMIT");
     const history = await apiJson<ApiSuccess<{ commits: Commit[] }>>("version/history", {
@@ -706,7 +711,7 @@ async function main(): Promise<void> {
     });
     assertEqual(history.data.commits[0]?.message, "api full initial", "Latest history message");
     const show = await apiJson<ApiSuccess<{ show: CommitDetail }>>(
-      `version/show?commit=${firstCommitSha}`,
+      `version/show?format=patch&commit=${firstCommitSha}`,
       { token: userToken }
     );
     assertEqual(show.data.show.commit.sha, firstCommitSha, "Show commit sha");
@@ -738,12 +743,12 @@ async function main(): Promise<void> {
     });
     assertErrorCode(missingCommit, "PATH_NOT_FOUND");
     await replaceNote(userToken, "/notes/a.md", "# Draft\nAction Item\nclosing\n");
-    const draftDiff = await apiJson<ApiSuccess<{ diff: string }>>("version/diff", {
+    const draftDiff = await apiJson<ApiSuccess<{ diff: string }>>("version/diff?format=patch", {
       token: userToken
     });
     assert(draftDiff.data.diff.includes("-# A"), "Draft diff should show removed line.");
     assert(draftDiff.data.diff.includes("+# Draft"), "Draft diff should show added line.");
-    await apiJson("version/discard", { method: "POST", token: userToken });
+    await apiJson("version/discard", { method: "POST", token: userToken, body: { all: true } });
     assertEqual(
       (await readNote(userToken, "/notes/a.md")).content,
       "# A\nAction Item\nclosing\n",
@@ -780,7 +785,7 @@ async function main(): Promise<void> {
       }
     });
     assertErrorCode(mismatchedRestoreType, "PATH_INVALID");
-    await apiJson("version/discard", { method: "POST", token: userToken });
+    await apiJson("version/discard", { method: "POST", token: userToken, body: { all: true } });
     await apiJson("version/restore", {
       method: "POST",
       token: userToken,
@@ -824,25 +829,26 @@ async function main(): Promise<void> {
       glob.data.matches.some((match) => match.path === "/notes/archive"),
       "Glob should find empty folder."
     );
-    const grep = await apiJson<
-      ApiSuccess<{ matches: { path: string; lineNumber: number; line: string }[] }>
-    >("search/grep", {
-      method: "POST",
-      token: userToken,
-      body: {
-        pattern: "action item",
-        ignoreCase: true,
-        glob: "notes/**/*.md",
-        context: 1
+    const grep = await apiJson<ApiSuccess<{ files: { matches: { line: string }[] }[] }>>(
+      "search/grep",
+      {
+        method: "POST",
+        token: userToken,
+        body: {
+          pattern: "action item",
+          ignoreCase: true,
+          glob: "notes/**/*.md",
+          context: 1
+        }
       }
-    });
-    assertEqual(grep.data.matches[0]?.line, "Action Item", "Grep match line");
-    const regex = await apiJson<ApiSuccess<{ matches: unknown[] }>>("search/grep", {
+    );
+    assertEqual(grep.data.files[0]?.matches[0]?.line, "Action Item", "Grep match line");
+    const regex = await apiJson<ApiSuccess<{ totalMatches: number }>>("search/grep", {
       method: "POST",
       token: userToken,
       body: { pattern: "Action\\s+Item", regex: true }
     });
-    assertEqual(regex.data.matches.length, 1, "Regex grep match count");
+    assertEqual(regex.data.totalMatches, 1, "Regex grep match count");
     const invalidRegex = await apiJson<ApiErrorBody>("search/grep", {
       method: "POST",
       token: userToken,
@@ -1017,7 +1023,7 @@ async function main(): Promise<void> {
     assertErrorCode(duplicateUnpublish, "SHARE_NOT_FOUND");
     const unpublished = await publicJson<ApiErrorBody>(`s/${published.data.share.slug}`, 404);
     assertErrorCode(unpublished, "SHARE_NOT_FOUND");
-    await apiJson("version/discard", { method: "POST", token: userToken });
+    await apiJson("version/discard", { method: "POST", token: userToken, body: { all: true } });
     const republished = await apiJson<ApiSuccess<{ share: Share }>>("shares", {
       method: "POST",
       token: userToken,

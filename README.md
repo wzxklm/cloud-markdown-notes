@@ -48,3 +48,5 @@ The source is mounted at `/app`. Open the [local web interface](http://127.0.0.1
 Run `sh tests/run-e2e.sh` on the host to start the isolated `notes-test` environment and run the billing, API, CLI, MCP, and browser tests. The suite resets its test database and workspace. Use dedicated test data. Reports are written to `runtime/fulltest-docker/`.
 
 For the official hosted instance, see the [production runbook](docs/production-operations.md).
+
+CLI and MCP writes return a versioned receipt. To record a task in history, commit the edited paths, for example `notes commit /docs/a.md -m "Update notes"`. See the [CLI skill](docs/skills/cloud-notes-cli/SKILL.md) for editing, preview and sharing examples.

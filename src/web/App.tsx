@@ -111,6 +111,7 @@ const errorMessages: Record<ErrorCode | "UNKNOWN", string> = {
   PATH_NOT_FOUND: "The path was not found.",
   PATH_ALREADY_EXISTS: "A file or folder already exists at that path.",
   NOTE_LIMIT_EXCEEDED: "This account has reached the note limit.",
+  VERSION_INVALID: "Read this note again to get a valid file version.",
   EDIT_CONFLICT: "The note changed on the server. Reload it before saving again.",
   COMMIT_MESSAGE_REQUIRED: "Commit message is required.",
   NO_CHANGES_TO_COMMIT: "There are no changes to commit.",
@@ -438,7 +439,7 @@ function WorkspacePage({
   async function loadNote(pathname: string) {
     const { note } = await apiJson<{ note: Note }>("/api/notes", {
       token,
-      query: { path: pathname }
+      query: { path: pathname, full:"true" }
     });
     setSelectedPath({ path: note.path, type: "note" });
     setSelectedNote(note);
@@ -466,6 +467,7 @@ function WorkspacePage({
       method: "PUT",
       query: { path: selectedNote.path },
       body: {
+        returnContent: true,
         content: editorContent,
         ifMatch: selectedNote.fileVersion
       }
@@ -479,7 +481,7 @@ function WorkspacePage({
     const { note } = await apiJson<{ note: Note }>("/api/notes", {
       token,
       method: "POST",
-      body: { path: newNotePath, content: "" }
+      body: { returnContent: true, path: newNotePath, content: "" }
     });
     setSelectedPath({ path: note.path, type: "note" });
     setSelectedNote(note);
@@ -543,7 +545,7 @@ function WorkspacePage({
       {
         token,
         method: "POST",
-        body: { message: commitMessage }
+        body: { message: commitMessage, all:true }
       }
     );
     setCommitMessage("");
@@ -552,21 +554,21 @@ function WorkspacePage({
   }
 
   async function refreshDiff() {
-    const { diff: nextDiff } = await apiJson<{ diff: string }>("/api/version/diff", { token });
+    const { diff: nextDiff } = await apiJson<{ diff: string }>("/api/version/diff", { token,query:{format:"patch"} });
     setDiff(nextDiff);
   }
 
   async function showCommit(commitSha: string) {
     const { show } = await apiJson<{ show: CommitDetail }>("/api/version/show", {
       token,
-      query: { commit: commitSha }
+      query: { commit: commitSha,format:"patch" }
     });
     setCommitDetail(show);
     setRestoreCommit(show.commit.sha);
   }
 
   async function discardChanges() {
-    await apiJson("/api/version/discard", { token, method: "POST" });
+    await apiJson("/api/version/discard", { token, method: "POST", body:{all:true} });
     setSelectedPath(null);
     setSelectedNote(null);
     setEditorContent("");
@@ -596,7 +598,7 @@ function WorkspacePage({
   }
 
   async function runGrep() {
-    const { matches } = await apiJson<{ matches: GrepMatch[] }>("/api/search/grep", {
+    const { files } = await apiJson<{ files: {path:string;matches:Omit<GrepMatch,"path">[]}[] }>("/api/search/grep", {
       token,
       method: "POST",
       body: {
@@ -607,7 +609,7 @@ function WorkspacePage({
         context: 0
       }
     });
-    setGrepResults(matches);
+    setGrepResults(files.flatMap(f=>f.matches.map(m=>({...m,path:f.path}))));
   }
 
   async function runRead() {

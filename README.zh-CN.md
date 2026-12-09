@@ -48,3 +48,5 @@ dev=(docker compose --env-file .env.dev --project-directory "$PWD" -f docker/com
 在主机运行 `sh tests/run-e2e.sh` 可启动独立的 `notes-test` 环境，执行计费、API、CLI、MCP 和浏览器测试。测试会重置测试库与工作区，使用专用测试数据；报告保存在 `runtime/fulltest-docker/`。
 
 维护官方托管实例时，请参阅[生产运维手册](docs/production-operations.zh-CN.md)。
+
+CLI 和 MCP 写入返回带版本号的回执。任务结束可用 `notes commit /docs/a.md -m "更新笔记"` 提交指定路径。编辑、预览与分享示例见 [CLI skill](docs/skills/cloud-notes-cli/SKILL.md)。

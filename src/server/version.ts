@@ -1,6 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import { execFile } from "node:child_process";
-import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { execFile, spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { rename, mkdtemp, readFile, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { apiSuccess } from "../shared/api";
@@ -12,6 +14,7 @@ import {
   assertCanAddMarkdownNotes,
   ensureUserGitWorkspace,
   normalizeApiPath,
+  getFileVersion,
   readEmptyFolderPaths,
   removeEmptyFolderPath,
   resolveWorkspacePath,
@@ -25,16 +28,24 @@ const gitMaxBuffer = 20 * 1024 * 1024;
 const gitGlobalOptions = ["-c", "core.quotepath=false"];
 const protectedPathSegments = new Set([".git", ".notes-meta"]);
 
-type CommitBody = {
+type Scope = { paths?: unknown; all?: unknown };
+type CommitBody = Scope & {
   message?: unknown;
 };
 
 type ShowQuery = {
+  paths?: string | string[];
+  path?: string;
+  limit?: string;
+  cursor?: string;
+  format?: string;
+  maxBytes?: string;
   commit?: unknown;
   commitSha?: unknown;
 };
 
 type RestoreBody = {
+  dryRun?: boolean;
   commit?: unknown;
   commitSha?: unknown;
   path?: unknown;
@@ -54,7 +65,7 @@ type RestoreType = "file" | "folder";
 export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, db: Database): void {
   const authenticate = makeAuthenticate(config, db);
 
-  app.get(
+  app.get<{ Querystring: ShowQuery }>(
     "/api/version/status",
     {
       preHandler: [authenticate]
@@ -67,12 +78,12 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       return apiSuccess({
-        changes: await getGitStatusChanges(userWorkspacePath)
+        changes: await statusDetails(userWorkspacePath, request.query)
       });
     }
   );
 
-  app.get(
+  app.get<{ Querystring: ShowQuery }>(
     "/api/version/diff",
     {
       preHandler: [authenticate]
@@ -85,7 +96,7 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       return apiSuccess({
-        diff: await getGitDiff(userWorkspacePath)
+        ...(await workspaceDiff(userWorkspacePath, request.query))
       });
     }
   );
@@ -101,36 +112,14 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
         return;
       }
 
+      rejectUnknown(request.body, ["message", "all", "paths"]);
       const message = readCommitMessage(request.body);
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
-      await runGit(userWorkspacePath, ["add", "-A"]);
-
-      const changes = await getGitStatusChanges(userWorkspacePath);
-      if (changes.length === 0) {
-        throw new WorkspaceError("NO_CHANGES_TO_COMMIT", "No changes to commit.", 409);
-      }
-
-      await runGit(userWorkspacePath, [
-        "-c",
-        "user.name=Cloud Markdown Notes",
-        "-c",
-        "user.email=notes@example.invalid",
-        "commit",
-        "-m",
-        message
-      ]);
-      const sha = (await runGit(userWorkspacePath, ["rev-parse", "HEAD"])).trim();
-
-      return apiSuccess({
-        commit: {
-          sha,
-          message
-        }
-      });
+      return apiSuccess(await commitWorkspace(userWorkspacePath, message, request.body));
     }
   );
 
-  app.get(
+  app.get<{ Querystring: ShowQuery }>(
     "/api/version/history",
     {
       preHandler: [authenticate]
@@ -143,7 +132,7 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       return apiSuccess({
-        commits: await getGitHistory(userWorkspacePath)
+        ...(await getGitHistory(userWorkspacePath, request.query))
       });
     }
   );
@@ -164,12 +153,12 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
       const commitSha = await resolveCommitSha(userWorkspacePath, requestedCommitSha);
 
       return apiSuccess({
-        show: await getGitCommitDetail(userWorkspacePath, commitSha)
+        show: await getGitCommitDetail(userWorkspacePath, commitSha, request.query)
       });
     }
   );
 
-  app.post(
+  app.post<{ Body: Scope & { dryRun?: boolean } }>(
     "/api/version/discard",
     {
       preHandler: [authenticate]
@@ -181,13 +170,51 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
       }
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
-      if (await hasHeadCommit(userWorkspacePath)) {
-        await runGit(userWorkspacePath, ["reset", "--hard", "HEAD"]);
+      rejectUnknown(request.body, ["all", "paths", "dryRun"]);
+      const selected = await readScope(userWorkspacePath, request.body);
+      const paths = await changedPaths(userWorkspacePath, selected);
+      if (request.body.dryRun === true) return apiSuccess({ paths });
+      if (request.body.dryRun !== undefined && request.body.dryRun !== false)
+        throw new WorkspaceError("VALIDATION_ERROR", "dryRun must be boolean.");
+      const headFolders = await readEmptyFolderPathsFromCommit(userWorkspacePath, "HEAD");
+      if (!selected) {
+        if (await hasHeadCommit(userWorkspacePath))
+          await runGit(userWorkspacePath, ["reset", "--hard", "HEAD"]);
+        await runGit(userWorkspacePath, ["clean", "-fd"]);
+        for (const folder of headFolders)
+          await mkdir(resolveWorkspacePath(userWorkspacePath, folder).absolutePath, {
+            recursive: true
+          });
+      } else {
+        for (const target of selected) {
+          const location = resolveWorkspacePath(userWorkspacePath, target);
+          if (
+            (await getCommitObjectType(userWorkspacePath, "HEAD", location.relativePath)) ||
+            headFolders.some((folder) => isApiPathWithin(folder, target))
+          ) {
+            await restoreFromHistory(userWorkspacePath, user.role, "HEAD", target);
+          } else {
+            await rm(location.absolutePath, { recursive: true, force: true });
+            await removeEmptyFolderPath(userWorkspacePath, target, { includeChildren: true });
+          }
+        }
       }
-      await runGit(userWorkspacePath, ["clean", "-fd"]);
+      return apiSuccess({ ok: true, paths });
+    }
+  );
 
+  app.post<{ Body: { path: string } }>(
+    "/api/version/revert",
+    { preHandler: [authenticate] },
+    async (request, reply) => {
+      const user = requireCurrentUser(request, reply);
+      if (!user) return;
+      const target = request.body?.path;
+      if (typeof target !== "string" || !target.endsWith(".md"))
+        throw new WorkspaceError("PATH_INVALID", "Expected a Markdown note path.");
+      const workspace = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       return apiSuccess({
-        ok: true
+        restored: await restoreFromHistory(workspace, user.role, "HEAD", target, "file")
       });
     }
   );
@@ -203,9 +230,54 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
         return;
       }
 
+      rejectUnknown(request.body, ["commit", "commitSha", "path", "type", "dryRun"]);
       const restoreRequest = readRestoreBody(request.body);
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const commitSha = await resolveCommitSha(userWorkspacePath, restoreRequest.commitSha);
+      if (request.body.dryRun !== undefined && typeof request.body.dryRun !== "boolean")
+        throw new WorkspaceError("VALIDATION_ERROR", "Invalid dryRun.");
+      if (request.body.dryRun) {
+        const scope = resolveWorkspacePath(userWorkspacePath, restoreRequest.path);
+        const snapshot = (await listFilesInCommit(userWorkspacePath, commitSha, scope.relativePath))
+          .filter((p) => !hasProtectedPathSegment(p))
+          .map(gitPathToApiPath);
+        const folders = (await readEmptyFolderPathsFromCommit(userWorkspacePath, commitSha)).filter(
+          (p) => isApiPathWithin(p, scope.apiPath)
+        );
+        if (!snapshot.length && !folders.length && scope.apiPath !== "/")
+          throw new WorkspaceError("PATH_NOT_FOUND", "Path not found in commit.", 404);
+        const objectType = await getCommitObjectType(
+          userWorkspacePath,
+          commitSha,
+          scope.relativePath
+        );
+        if (
+          restoreRequest.type &&
+          restoreRequest.type !== inferRestoreType(objectType, folders.length > 0)
+        )
+          throw new WorkspaceError(
+            "PATH_INVALID",
+            "Restore type does not match the committed path."
+          );
+        const paths = new Set([scope.apiPath, ...snapshot, ...folders]);
+        async function visit(p: string) {
+          const info = await stat(resolveWorkspacePath(userWorkspacePath, p).absolutePath).catch(
+            (error) => {
+              if (isNodeError(error, "ENOENT")) return null;
+              throw error;
+            }
+          );
+          if (!info) return;
+          paths.add(p);
+          if (info.isDirectory())
+            for (const entry of await readdir(
+              resolveWorkspacePath(userWorkspacePath, p).absolutePath
+            ))
+              if (!protectedPathSegments.has(entry)) await visit(path.posix.join(p, entry));
+        }
+        await visit(scope.apiPath);
+        return apiSuccess({ paths: [...paths].sort() });
+      }
       const restored = await restoreFromHistory(
         userWorkspacePath,
         user.role,
@@ -221,6 +293,196 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
   );
 }
 
+function rejectUnknown(input: object | undefined, allowed: string[]) {
+  if (input && Object.keys(input).some((key) => !allowed.includes(key)))
+    throw new WorkspaceError("VALIDATION_ERROR", "Unknown request parameter.");
+}
+
+async function readScope(workspace: string, scope?: Scope): Promise<string[] | undefined> {
+  if (scope?.all === true && scope.paths === undefined) return undefined;
+  if (
+    (scope?.all !== false && scope?.all !== undefined) ||
+    !Array.isArray(scope?.paths) ||
+    !scope.paths.length
+  ) {
+    throw new WorkspaceError("VALIDATION_ERROR", "Supply paths or all: true.");
+  }
+  const paths = new Set<string>();
+  for (const item of scope.paths) {
+    if (typeof item === "object" && item !== null) {
+      rejectUnknown(item, ["path", "fileVersion"]);
+      if (typeof item.fileVersion !== "string" || !/^[0-9a-f]{64}$/.test(item.fileVersion))
+        throw new WorkspaceError("VERSION_INVALID", "Expected the reviewed version for this note.");
+    }
+    const target = typeof item === "string" ? item : item?.path;
+    if (typeof target !== "string")
+      throw new WorkspaceError("VALIDATION_ERROR", "Expected an absolute workspace path.");
+    const resolved = resolveWorkspacePath(workspace, target);
+    if (resolved.apiPath === "/")
+      throw new WorkspaceError("VALIDATION_ERROR", "Use all: true for the workspace root.");
+    if (
+      item?.fileVersion !== undefined &&
+      item.fileVersion !==
+        (await readFile(resolved.absolutePath, "utf8")
+          .then(getFileVersion)
+          .catch((error) => {
+            if (isNodeError(error, "ENOENT") || isNodeError(error, "EISDIR")) return null;
+            throw error;
+          }))
+    ) {
+      throw new WorkspaceError("EDIT_CONFLICT", "Selected file changed.", 409);
+    }
+    paths.add(resolved.apiPath);
+  }
+  return [...paths];
+}
+
+export async function changedPaths(workspace: string, selected?: string[]) {
+  const changes = await getGitStatusChanges(workspace);
+  const oldFolders = await readEmptyFolderPathsFromCommit(workspace, "HEAD");
+  const currentFolders = await readEmptyFolderPaths(workspace);
+  const paths = new Set(
+    changes
+      .flatMap((c) => [c.path, ...(c.oldPath ? [c.oldPath] : [])])
+      .filter((p) => !hasProtectedPathSegment(p))
+  );
+  for (const folder of [...oldFolders, ...currentFolders]) {
+    if (oldFolders.includes(folder) !== currentFolders.includes(folder)) paths.add(folder);
+  }
+  return [...paths]
+    .filter((p) => !selected || selected.some((target) => isApiPathWithin(p, target)))
+    .sort();
+}
+
+export async function commitWorkspace(workspace: string, message: string, scope: Scope) {
+  const selected = await readScope(workspace, scope);
+  const files = await changedPaths(workspace, selected);
+  if (!files.length || selected?.some((target) => !files.some((p) => isApiPathWithin(p, target))))
+    throw new WorkspaceError("NO_CHANGES_TO_COMMIT", "No changes to commit.", 409);
+  const dir = await mkdtemp(path.join(tmpdir(), "notes-commit-"));
+  const index = path.join(dir, "index");
+  const git = (args: string[]) => runGit(workspace, args, [0], index);
+  try {
+    const head = (await hasHeadCommit(workspace))
+      ? (await git(["rev-parse", "HEAD"])).trim()
+      : undefined;
+    if (head) await git(["read-tree", head]);
+    const changes = await getGitStatusChanges(workspace);
+    const targets = changes
+      .flatMap((c) => [c.path, ...(c.oldPath ? [c.oldPath] : [])])
+      .filter((p) => files.includes(p))
+      .map((p) => p.slice(1));
+    if (!selected) await git(["add", "-A"]);
+    else {
+      if (targets.length) await git(["add", "-A", "--", ...targets]);
+      const oldFolders = await readEmptyFolderPathsFromCommit(workspace, "HEAD");
+      const current = await readEmptyFolderPaths(workspace);
+      const inScope = (p: string) => selected.some((target) => isApiPathWithin(p, target));
+      const merged = [...oldFolders.filter((p) => !inScope(p)), ...current.filter(inScope)].sort(
+        (a, b) => a.localeCompare(b)
+      );
+      // A file commit can change whether an ancestor is empty.
+      for (const parent of new Set([...oldFolders, ...current])) {
+        if (!selected.some((target) => target.startsWith(parent + "/"))) continue;
+        const tracked = await git(["ls-files", "-z", "--", parent.slice(1)]);
+        const empty = !tracked && !merged.some((p) => p.startsWith(parent + "/"));
+        const index = merged.indexOf(parent);
+        if (index !== -1 && !empty) merged.splice(index, 1);
+        if (index === -1 && empty && current.includes(parent)) merged.push(parent);
+      }
+      merged.sort((a, b) => a.localeCompare(b));
+      if (JSON.stringify(merged) !== JSON.stringify(oldFolders)) {
+        const temp = path.join(dir, "folders.json");
+        await writeFile(temp, JSON.stringify(merged, null, 2) + "\n");
+        const blob = (await git(["hash-object", "-w", temp])).trim();
+        await git([
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          "100644",
+          blob,
+          ".notes-meta/folders.json"
+        ]);
+      }
+    }
+    const tree = (await git(["write-tree"])).trim();
+    const sha = (
+      await git([
+        "-c",
+        "user.name=Cloud Markdown Notes",
+        "-c",
+        "user.email=notes@example.invalid",
+        "commit-tree",
+        tree,
+        ...(head ? ["-p", head] : []),
+        "-m",
+        message
+      ])
+    ).trim();
+    await git(["update-ref", "HEAD", sha, head ?? "0".repeat(40)]);
+    await runGit(workspace, ["read-tree", sha]);
+    return {
+      commit: { sha, message },
+      files,
+      remainingChanges: (await changedPaths(workspace)).length
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function dirtyTimes(workspace: string): Promise<Record<string, string | null>> {
+  try {
+    return JSON.parse(await readFile(path.join(workspace, ".git", "notes-dirty-times"), "utf8"));
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return {};
+    throw error;
+  }
+}
+export async function recordDirtyTimes(workspace: string, before: string[]) {
+  const prior = new Set(before);
+  const known = await dirtyTimes(workspace);
+  const after = await changedPaths(workspace);
+  const now = new Date().toISOString();
+  const next = Object.fromEntries(after.map((p) => [p, known[p] ?? (prior.has(p) ? null : now)]));
+  const destination = path.join(workspace, ".git", "notes-dirty-times");
+  await writeFile(destination + ".tmp", JSON.stringify(next));
+  await rename(destination + ".tmp", destination);
+}
+async function statusDetails(workspace: string, query: ShowQuery) {
+  const known = await dirtyTimes(workspace);
+  const changes = (await getGitStatusChanges(workspace)).filter(
+    (c) => !hasProtectedPathSegment(c.path)
+  );
+  const all = await changedPaths(workspace);
+  const old = await readEmptyFolderPathsFromCommit(workspace, "HEAD");
+  for (const p of all)
+    if (!changes.some((c) => c.path === p))
+      changes.push({
+        path: p,
+        changeType: old.includes(p) ? "deleted" : "untracked",
+        indexStatus: " ",
+        worktreeStatus: old.includes(p) ? "D" : "?"
+      });
+  const scope = queryPaths(query);
+  return Promise.all(
+    changes
+      .filter((c) => matchesPaths(c.path, scope))
+      .map(async (c) => {
+        const location = path.join(workspace, c.path.slice(1));
+        const info = await stat(location).catch((error) => {
+          if (isNodeError(error, "ENOENT")) return null;
+          throw error;
+        });
+        return {
+          ...c,
+          lastModified: info?.mtime.toISOString() ?? null,
+          firstUncommittedAt: known[c.path] ?? null
+        };
+      })
+  );
+}
+
 async function getGitStatusChanges(userWorkspacePath: string): Promise<GitStatusChange[]> {
   const output = await runGit(userWorkspacePath, [
     "status",
@@ -232,10 +494,82 @@ async function getGitStatusChanges(userWorkspacePath: string): Promise<GitStatus
   return parseGitStatusOutput(output);
 }
 
-async function getGitDiff(userWorkspacePath: string): Promise<string> {
+function queryPaths(query: ShowQuery): string[] {
+  return (Array.isArray(query.paths) ? query.paths : query.paths ? [query.paths] : []).map(
+    normalizeApiPath
+  );
+}
+function matchesPaths(p: string, paths: string[]) {
+  return !paths.length || paths.some((target) => isApiPathWithin(p, target));
+}
+function integerOption(value: string | undefined, fallback: number, max: number) {
+  const n = value === undefined ? fallback : Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > max)
+    throw new WorkspaceError("VALIDATION_ERROR", "Numeric option outside supported range.");
+  return n;
+}
+function diffOptions(query: ShowQuery) {
+  const format = query.format ?? "stat";
+  if (!["stat", "names", "patch"].includes(format))
+    throw new WorkspaceError("VALIDATION_ERROR", "Expected stat, names or patch.");
+  const filter = queryPaths(query);
+  const paths = filter.includes("/") ? [] : filter.map((p) => p.slice(1));
+  return {
+    format,
+    options: format === "stat" ? ["--stat"] : format === "names" ? ["--name-only"] : ["--patch"],
+    paths,
+    maxBytes: integerOption(query.maxBytes, 65536, 1048576)
+  };
+}
+function clip(text: string, limit: number) {
+  const bytes = Buffer.from(text);
+  if (bytes.length <= limit) return { diff: text, truncated: false };
+  let end = limit;
+  while (end > 0 && (bytes[end] & 192) === 128) end--;
+  return { diff: bytes.subarray(0, end).toString(), truncated: true };
+}
+async function workspaceDiff(workspace: string, query: ShowQuery) {
+  const { format, maxBytes } = diffOptions(query);
+  const files = (await getGitStatusChanges(workspace))
+    .filter((c) => matchesPaths(c.path, queryPaths(query)))
+    .map((c) => ({ path: c.path, status: c.changeType }));
+  const text =
+    format === "names" ? files.map((f) => f.path).join("\n") : await getGitDiff(workspace, query);
+  return { ...clip(text, maxBytes), files, format };
+}
+async function boundedGitDiff(cwd: string, args: string[], budget: number, allowed = [0]) {
+  const child = spawn("git", [...gitGlobalOptions, ...args], {
+    cwd,
+    env: { ...process.env, GIT_LITERAL_PATHSPECS: "1" },
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  const chunks: Buffer[] = [];
+  let remaining = budget + 4;
+  child.stdout.on("data", (data: Buffer) => {
+    if (remaining > 0) {
+      const part = data.subarray(0, remaining);
+      chunks.push(part);
+      remaining -= part.length;
+    }
+  });
+  const [code] = await once(child, "close");
+  if (!allowed.includes(code)) throw new Error("Unable to read Git differences.");
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function getGitDiff(userWorkspacePath: string, query: ShowQuery): Promise<string> {
+  const { options, paths, maxBytes } = diffOptions(query);
   const parts: string[] = [];
-  const cachedDiff = await runGit(userWorkspacePath, ["diff", "--cached", "--"]);
-  const workingTreeDiff = await runGit(userWorkspacePath, ["diff", "--"]);
+  const cachedDiff = await boundedGitDiff(
+    userWorkspacePath,
+    ["diff", "--cached", ...options, "--", ...paths],
+    maxBytes
+  );
+  const workingTreeDiff = await boundedGitDiff(
+    userWorkspacePath,
+    ["diff", ...options, "--", ...paths],
+    maxBytes
+  );
 
   if (cachedDiff) {
     parts.push(cachedDiff.trimEnd());
@@ -245,14 +579,19 @@ async function getGitDiff(userWorkspacePath: string): Promise<string> {
     parts.push(workingTreeDiff.trimEnd());
   }
 
+  let remaining = maxBytes - Buffer.byteLength(parts.join("\n"));
   for (const filePath of await listUntrackedFiles(userWorkspacePath)) {
-    const untrackedDiff = await runGit(
+    if (remaining < 0) break;
+    if (!matchesPaths(gitPathToApiPath(filePath), queryPaths(query))) continue;
+    const untrackedDiff = await boundedGitDiff(
       userWorkspacePath,
-      ["diff", "--no-index", "--", "/dev/null", filePath],
+      ["diff", "--no-index", ...options, "--", "/dev/null", filePath],
+      remaining,
       [0, 1]
     );
     if (untrackedDiff) {
       parts.push(untrackedDiff.trimEnd());
+      remaining -= Buffer.byteLength(untrackedDiff.trimEnd()) + 1;
     }
   }
 
@@ -270,18 +609,25 @@ async function listUntrackedFiles(userWorkspacePath: string): Promise<string[]> 
   return output.split("\0").filter(Boolean);
 }
 
-async function getGitHistory(userWorkspacePath: string) {
+async function getGitHistory(userWorkspacePath: string, query: ShowQuery) {
+  const limit = integerOption(query.limit, 30, 200);
+  const target = query.path ? normalizeApiPath(query.path) : "/";
   if (!(await hasHeadCommit(userWorkspacePath))) {
-    return [];
+    return { commits: [], nextCursor: null };
   }
-
+  const cursor = query.cursor ? await resolveCommitSha(userWorkspacePath, query.cursor) : undefined;
   const output = await runGit(userWorkspacePath, [
     "log",
     "--date=iso-strict",
-    "--pretty=format:%H%x00%cI%x00%s%x1e"
+    "--pretty=format:%H%x00%cI%x00%s%x1e",
+    "-n",
+    String(limit + 1),
+    ...(cursor ? [cursor] : []),
+    "--",
+    ...(target === "/" ? [] : [target.slice(1)])
   ]);
 
-  return output
+  const entries = output
     .split("\x1e")
     .map((record) => record.trimStart())
     .filter(Boolean)
@@ -293,9 +639,36 @@ async function getGitHistory(userWorkspacePath: string) {
         committedAt
       };
     });
+  const commits = await Promise.all(
+    entries.slice(0, limit).map(async (entry) => ({
+      ...entry,
+      files: await commitFiles(userWorkspacePath, entry.sha, [])
+    }))
+  );
+  return { commits, nextCursor: entries[limit]?.sha ?? null };
 }
 
-async function getGitCommitDetail(userWorkspacePath: string, commitSha: string) {
+async function commitFiles(workspace: string, sha: string, paths: string[]) {
+  const raw = await runGit(workspace, [
+    "diff-tree",
+    "--root",
+    "--no-commit-id",
+    "-r",
+    "--no-renames",
+    "--name-status",
+    "-z",
+    sha,
+    "--",
+    ...paths
+  ]);
+  const parts = raw.split("\0"),
+    files = [];
+  for (let i = 0; i + 1 < parts.length; i += 2)
+    files.push({ path: gitPathToApiPath(parts[i + 1]), status: parts[i] });
+  return files;
+}
+async function getGitCommitDetail(userWorkspacePath: string, commitSha: string, query: ShowQuery) {
+  const { options, paths, maxBytes, format } = diffOptions(query);
   const [metadata, diff] = await Promise.all([
     runGit(userWorkspacePath, [
       "show",
@@ -304,7 +677,11 @@ async function getGitCommitDetail(userWorkspacePath: string, commitSha: string) 
       "--pretty=format:%H%x00%cI%x00%s",
       commitSha
     ]),
-    runGit(userWorkspacePath, ["show", "--format=", "--patch", "--find-renames", commitSha])
+    boundedGitDiff(
+      userWorkspacePath,
+      ["show", "--format=", ...options, "--find-renames", commitSha, "--", ...paths],
+      maxBytes
+    )
   ]);
   const [sha, committedAt, message] = metadata.split("\0");
 
@@ -314,7 +691,9 @@ async function getGitCommitDetail(userWorkspacePath: string, commitSha: string) 
       message,
       committedAt
     },
-    diff: diff.trimEnd()
+    ...clip(diff.trimEnd(), maxBytes),
+    format,
+    files: await commitFiles(userWorkspacePath, commitSha, paths)
   };
 }
 
@@ -630,14 +1009,19 @@ function readRestoreBody(body: RestoreBody | undefined): {
     throw new WorkspaceError("VALIDATION_ERROR", "Path is required.");
   }
 
-  if (body.type !== undefined && body.type !== "file" && body.type !== "folder") {
+  if (
+    body.type !== undefined &&
+    body.type !== "note" &&
+    body.type !== "file" &&
+    body.type !== "folder"
+  ) {
     throw new WorkspaceError("VALIDATION_ERROR", "Restore type must be file or folder.");
   }
 
   return {
     commitSha: commitSha.trim(),
     path: normalizeApiPath(body.path),
-    type: body.type
+    type: body.type === "note" ? "file" : body.type
   };
 }
 
@@ -773,11 +1157,13 @@ function getParentApiPath(apiPath: string): string {
 async function runGit(
   cwd: string,
   args: string[],
-  allowedExitCodes: readonly number[] = [0]
+  allowedExitCodes: readonly number[] = [0],
+  index?: string
 ): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", [...gitGlobalOptions, ...args], {
       cwd,
+      env: { ...process.env, GIT_LITERAL_PATHSPECS: "1", ...(index && { GIT_INDEX_FILE: index }) },
       maxBuffer: gitMaxBuffer,
       timeout: 10000
     });

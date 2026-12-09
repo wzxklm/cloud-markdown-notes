@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { describeEntries, isPathPresentAtHead, readNoteLines, readReadQuery } from "./extensions";
 import path from "node:path";
 import { apiSuccess } from "../shared/api";
 import { makeAuthenticate, requireCurrentUser } from "./auth";
@@ -10,6 +12,8 @@ import {
   assertWorkspacePathAvailable,
   ensureUserGitWorkspace,
   getFileVersion,
+  splitContentLines,
+  rememberVersion,
   moveEmptyFolderPaths,
   normalizeApiPath,
   readMergedFolderEntries,
@@ -25,25 +29,40 @@ type PathBody = {
 };
 
 type NoteBody = PathBody & {
+  returnContent?: boolean;
   content?: unknown;
 };
 
 type ReplaceNoteBody = {
+  returnContent?: boolean;
   content?: unknown;
   ifMatch?: unknown;
 };
 
 type EditNoteBody = ReplaceNoteBody & {
+  oldText?: unknown;
+  newText?: unknown;
+  replaceAll?: boolean;
+  edits?: EditNoteBody[];
+  insertAfter?: number;
+  append?: boolean;
   fromLine?: unknown;
   toLine?: unknown;
 };
 
 type MoveBody = {
+  ifMatch?: unknown;
   fromPath?: unknown;
   toPath?: unknown;
 };
 
 type PathQuery = {
+  dryRun?: string;
+  full?: string;
+  limit?: string;
+  offset?: string;
+  depth?: string;
+  ifMatch?: unknown;
   path?: unknown;
 };
 
@@ -107,12 +126,12 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
 
       return apiSuccess({
         path: workspacePath.apiPath,
-        entries
+        entries: await describeEntries(userWorkspacePath, entries)
       });
     }
   );
 
-  app.get(
+  app.get<{ Querystring: PathQuery }>(
     "/api/tree",
     {
       preHandler: [authenticate]
@@ -124,8 +143,15 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
       }
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
+      const depth = request.query.depth === undefined ? Infinity : Number(request.query.depth);
+      if (request.query.depth !== undefined && (!Number.isInteger(depth) || depth < 0))
+        throw new WorkspaceError("VALIDATION_ERROR", "Invalid depth.");
       return apiSuccess({
-        tree: await readWorkspaceTree(userWorkspacePath)
+        tree: (
+          await describeEntries(userWorkspacePath, [
+            await readWorkspaceTree(userWorkspacePath, readQueryPath(request.query, "/"), depth)
+          ])
+        )[0]
       });
     }
   );
@@ -192,12 +218,28 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
         return;
       }
 
+      if (Object.keys(request.query).some((key) => !["path", "dryRun"].includes(key)))
+        throw new WorkspaceError("VALIDATION_ERROR", "Unknown deletion parameter.");
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const folderPath = readQueryPath(request.query);
       const workspacePath = resolveWorkspacePath(userWorkspacePath, folderPath);
       assertNotRoot(workspacePath.apiPath);
       await assertExistingFolder(userWorkspacePath, workspacePath.apiPath);
 
+      if (request.query.dryRun !== undefined && !["true", "false"].includes(request.query.dryRun))
+        throw new WorkspaceError("VALIDATION_ERROR", "Invalid dryRun.");
+      if (request.query.dryRun === "true") {
+        const paths: string[] = [];
+        async function collect(folder: string) {
+          paths.push(folder);
+          for (const entry of await readMergedFolderEntries(userWorkspacePath, folder)) {
+            if (entry.type === "folder") await collect(entry.path);
+            else paths.push(entry.path);
+          }
+        }
+        await collect(folderPath);
+        return apiSuccess({ paths });
+      }
       if (await physicalPathExists(workspacePath.absolutePath)) {
         await rm(workspacePath.absolutePath, { recursive: true, force: true });
       }
@@ -231,12 +273,18 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
       await assertCanAddMarkdownNotes(user.role, userWorkspacePath, 1);
 
       await mkdir(path.dirname(workspacePath.absolutePath), { recursive: true });
-      await writeFile(workspacePath.absolutePath, content, "utf8");
+      await writeNote(workspacePath.absolutePath, content);
       await removeEmptyFolderPath(userWorkspacePath, getParentApiPath(workspacePath.apiPath));
 
       void reply.status(201).send(
         apiSuccess({
-          note: toNoteResponse(workspacePath.apiPath, content)
+          note: await writeReceipt(
+            userWorkspacePath,
+            workspacePath.apiPath,
+            content,
+            request.body.returnContent,
+            ""
+          )
         })
       );
     }
@@ -255,7 +303,12 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const notePath = readQueryPath(request.query);
-      const note = await readExistingNote(userWorkspacePath, notePath);
+      const page = readReadQuery(request.query);
+      const note = await readNoteLines(
+        userWorkspacePath,
+        notePath,
+        request.query.full === "true" ? { limit: Number.MAX_SAFE_INTEGER } : page
+      );
 
       return apiSuccess({ note });
     }
@@ -277,15 +330,18 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const notePath = readQueryPath(request.query);
       const currentNote = await readExistingNote(userWorkspacePath, notePath);
-      if (currentNote.fileVersion !== ifMatch) {
-        throw new WorkspaceError("EDIT_CONFLICT", "Note has been modified.", 409);
-      }
-
+      await checkVersion(userWorkspacePath, currentNote, ifMatch);
       const workspacePath = resolveWorkspacePath(userWorkspacePath, notePath);
-      await writeFile(workspacePath.absolutePath, content, "utf8");
+      await writeNote(workspacePath.absolutePath, content);
 
       return apiSuccess({
-        note: toNoteResponse(workspacePath.apiPath, content)
+        note: await writeReceipt(
+          userWorkspacePath,
+          workspacePath.apiPath,
+          content,
+          request.body.returnContent,
+          currentNote.content
+        )
       });
     }
   );
@@ -301,20 +357,29 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
         return;
       }
 
-      const edit = readEditNoteBody(request.body);
+      const ifMatch = readIfMatch(request.body?.ifMatch);
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const notePath = readQueryPath(request.query);
       const currentNote = await readExistingNote(userWorkspacePath, notePath);
-      if (currentNote.fileVersion !== edit.ifMatch) {
-        throw new WorkspaceError("EDIT_CONFLICT", "Note has been modified.", 409);
-      }
-
+      await checkVersion(userWorkspacePath, currentNote, ifMatch);
       const workspacePath = resolveWorkspacePath(userWorkspacePath, notePath);
-      const content = applyLineEdit(currentNote.content, edit);
-      await writeFile(workspacePath.absolutePath, content, "utf8");
+      const edit = editContent(currentNote.content, request.body, ifMatch);
+      const content = edit.content;
+      await writeNote(workspacePath.absolutePath, content);
 
       return apiSuccess({
-        note: toNoteResponse(workspacePath.apiPath, content)
+        note: {
+          ...(await writeReceipt(
+            userWorkspacePath,
+            workspacePath.apiPath,
+            content,
+            request.body.returnContent,
+            currentNote.content,
+            edit.fromLine,
+            edit.toLine
+          )),
+          ...edit.details
+        }
       });
     }
   );
@@ -337,6 +402,12 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
       const fromWorkspacePath = resolveWorkspacePath(userWorkspacePath, fromPath);
       const toWorkspacePath = await assertWorkspacePathAvailable(userWorkspacePath, toPath);
       await assertExistingNotePath(fromWorkspacePath.absolutePath);
+      if (request.body.ifMatch !== undefined)
+        await checkVersion(
+          userWorkspacePath,
+          await readExistingNote(userWorkspacePath, fromPath),
+          readIfMatch(request.body.ifMatch)
+        );
       await assertParentFolderExists(userWorkspacePath, toWorkspacePath.apiPath);
 
       await mkdir(path.dirname(toWorkspacePath.absolutePath), { recursive: true });
@@ -349,7 +420,13 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
 
       const content = await readFile(toWorkspacePath.absolutePath, "utf8");
       return apiSuccess({
-        note: toNoteResponse(toWorkspacePath.apiPath, content)
+        note: await writeReceipt(
+          userWorkspacePath,
+          toWorkspacePath.apiPath,
+          content,
+          false,
+          content
+        )
       });
     }
   );
@@ -365,11 +442,19 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
         return;
       }
 
+      if (Object.keys(request.query).some((key) => !["path", "ifMatch"].includes(key)))
+        throw new WorkspaceError("VALIDATION_ERROR", "Unknown deletion parameter.");
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const notePath = readQueryPath(request.query);
       assertMarkdownNotePath(notePath);
       const workspacePath = resolveWorkspacePath(userWorkspacePath, notePath);
       await assertExistingNotePath(workspacePath.absolutePath);
+      if (request.query.ifMatch !== undefined)
+        await checkVersion(
+          userWorkspacePath,
+          await readExistingNote(userWorkspacePath, notePath),
+          readIfMatch(request.query.ifMatch)
+        );
       await rm(workspacePath.absolutePath, { force: true });
       await refreshEmptyFolderRecord(userWorkspacePath, getParentApiPath(workspacePath.apiPath));
 
@@ -433,6 +518,144 @@ function readIfMatch(ifMatch: unknown): string {
   return ifMatch;
 }
 
+async function checkVersion(workspace: string, note: NoteResponse, expected: string) {
+  const versions = path.join(workspace, ".git", "notes-versions", getFileVersion(note.path));
+  const hashes = splitContentLines(note.content).map(getFileVersion);
+  if (expected !== note.fileVersion) {
+    if (!/^[a-f0-9]{64}$/.test(expected))
+      throw new WorkspaceError("VERSION_INVALID", "Expected a fileVersion returned for this note.");
+    let old: string[];
+    try {
+      old = JSON.parse(await readFile(path.join(versions, expected), "utf8"));
+    } catch (error) {
+      if (!isNodeError(error, "ENOENT")) throw error;
+      throw new WorkspaceError("VERSION_INVALID", "Unknown version for this note.");
+    }
+    let start = 0,
+      suffix = 0;
+    while (start < old.length && start < hashes.length && old[start] === hashes[start]) start++;
+    while (
+      suffix < old.length - start &&
+      suffix < hashes.length - start &&
+      old[old.length - 1 - suffix] === hashes[hashes.length - 1 - suffix]
+    )
+      suffix++;
+    throw new WorkspaceError(
+      "EDIT_CONFLICT",
+      "Read the changed range and reconcile the edit.",
+      409,
+      {
+        currentFileVersion: note.fileVersion,
+        totalLines: hashes.length,
+        changedRange: { fromLine: start + 1, toLine: hashes.length - suffix }
+      }
+    );
+  }
+  await rememberVersion(workspace, note.path, note.content);
+}
+
+function editContent(current: string, body: EditNoteBody, ifMatch: string) {
+  if (
+    [
+      body.oldText !== undefined,
+      body.edits !== undefined,
+      body.insertAfter !== undefined,
+      body.append !== undefined,
+      body.fromLine !== undefined || body.toLine !== undefined
+    ].filter(Boolean).length !== 1
+  )
+    throw new WorkspaceError("VALIDATION_ERROR", "Choose exactly one edit form.");
+  const lines = splitContentLines(current);
+  const details: Record<string, unknown> = {};
+  if (body.oldText !== undefined) {
+    const { oldText, newText, replaceAll } = body;
+    if (
+      typeof oldText !== "string" ||
+      !oldText.length ||
+      typeof newText !== "string" ||
+      (replaceAll !== undefined && typeof replaceAll !== "boolean")
+    )
+      throw new WorkspaceError(
+        "VALIDATION_ERROR",
+        "Provide nonempty oldText and a string newText."
+      );
+    const pieces = current.split(oldText);
+    const count = pieces.length - 1;
+    if (!count || (count > 1 && !replaceAll))
+      throw new WorkspaceError(
+        "VALIDATION_ERROR",
+        count ? "Multiple matches. Set replaceAll to replace each occurrence." : "Text not found."
+      );
+    let line = 1;
+    const ranges = pieces.slice(0, -1).map((piece) => {
+      line += piece.split("\n").length - 1;
+      const fromLine = line;
+      line += oldText.split("\n").length - 1;
+      return { fromLine, toLine: line };
+    });
+    return {
+      content: pieces.join(newText),
+      fromLine: ranges[0].fromLine,
+      toLine: ranges[count - 1].toLine,
+      details: { replacementCount: count, changedRanges: ranges }
+    };
+  }
+  if (body.edits === undefined && body.insertAfter === undefined && body.append === undefined) {
+    const edit = readEditNoteBody(body);
+    return { ...edit, content: applyLineEdit(current, edit), details };
+  }
+  const edits = body.edits ?? [body];
+  if (!Array.isArray(edits) || !edits.length)
+    throw new WorkspaceError("VALIDATION_ERROR", "Provide at least one edit.");
+  const operations = edits
+    .map((item) => {
+      if (!item || typeof item !== "object")
+        throw new WorkspaceError("VALIDATION_ERROR", "Expected an edit object.");
+      const replacement = readRequiredContent(item.content);
+      if (
+        [
+          item.append === true,
+          item.insertAfter !== undefined,
+          item.fromLine !== undefined || item.toLine !== undefined
+        ].filter(Boolean).length !== 1
+      )
+        throw new WorkspaceError("VALIDATION_ERROR", "Choose one operation per edit.");
+      if (item.append === true || item.insertAfter !== undefined) {
+        const at = item.append === true ? lines.length : item.insertAfter;
+        if (typeof at !== "number" || !Number.isInteger(at) || at < 0 || at > lines.length)
+          throw new WorkspaceError("VALIDATION_ERROR", "Insertion point is outside the note.");
+        return { start: at, end: at, replacement };
+      }
+      const edit = readEditNoteBody({ ...item, ifMatch });
+      return { start: edit.fromLine - 1, end: edit.toLine, replacement };
+    })
+    .sort((a, b) => a.start - b.start);
+  const next: string[] = [];
+  let cursor = 0;
+  details.ranges = operations.map(({ start, end, replacement }, i) => {
+    if (start < cursor || end > lines.length || (i > 0 && start === operations[i - 1].start))
+      throw new WorkspaceError("VALIDATION_ERROR", "Ranges overlap or exceed the note.");
+    for (const line of lines.slice(cursor, start)) next.push(line);
+    const from = next.length + 1;
+    for (const line of splitContentLines(replacement)) next.push(line);
+    cursor = end;
+    return {
+      old: { fromLine: start + 1, toLine: end },
+      updated: { fromLine: from, toLine: next.length }
+    };
+  });
+  for (const line of lines.slice(cursor)) next.push(line);
+  const trailing =
+    current.endsWith("\n") ||
+    (cursor === lines.length && operations[operations.length - 1].replacement.endsWith("\n"));
+  return {
+    content: next.join("\n") + (next.length && trailing ? "\n" : ""),
+    fromLine: operations[0].start + 1,
+    toLine: cursor,
+    details
+  };
+}
+
 function readEditNoteBody(body: EditNoteBody | undefined): {
   ifMatch: string;
   fromLine: number;
@@ -484,15 +707,6 @@ function applyLineEdit(
     currentContent.endsWith("\n") ||
     (edit.toLine === currentLines.length && edit.content.endsWith("\n"));
   return `${nextLines.join("\n")}${preservesFinalLineEnding ? "\n" : ""}`;
-}
-
-function splitContentLines(content: string): string[] {
-  if (!content) {
-    return [];
-  }
-
-  const withoutFinalLineEnding = content.endsWith("\n") ? content.slice(0, -1) : content;
-  return withoutFinalLineEnding.split(/\r?\n/);
 }
 
 function assertMarkdownNotePath(apiPath: string): void {
@@ -562,6 +776,42 @@ async function refreshEmptyFolderRecord(userWorkspacePath: string, apiPath: stri
 
     throw error;
   }
+}
+
+async function writeNote(destination: string, content: string) {
+  const temp = destination + "." + randomUUID() + ".tmp";
+  try {
+    await writeFile(temp, content, { flag: "wx", mode: 0o600 });
+    await rename(temp, destination);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+async function writeReceipt(
+  workspace: string,
+  path: string,
+  content: string,
+  returnContent: boolean | undefined,
+  previous: string,
+  fromLine = 1,
+  toLine = splitContentLines(previous).length
+) {
+  const totalLines = splitContentLines(content).length;
+  const lineDelta = totalLines - splitContentLines(previous).length;
+  const hasSnapshot = await isPathPresentAtHead(workspace, path);
+  return {
+    path,
+    fileVersion: await rememberVersion(workspace, path, content),
+    totalLines,
+    lineDelta,
+    changedRange: { fromLine, toLine: Math.max(fromLine, toLine + lineDelta) },
+    committed: false,
+    ...(!hasSnapshot && {
+      hint: "No snapshot at HEAD. Commit this note to make this version recoverable."
+    }),
+    ...(returnContent === true && { content })
+  };
 }
 
 function toNoteResponse(apiPath: string, content: string): NoteResponse {

@@ -1,7 +1,10 @@
+import { changedPaths, commitWorkspace } from "./version";
 import type { FastifyInstance } from "fastify";
-import { execFile } from "node:child_process";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, rm, rmdir, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from "fflate";
@@ -15,12 +18,13 @@ import {
   assertCanAddMarkdownNotes,
   ensureUserGitWorkspace,
   getFileVersion,
+  splitContentLines,
+  rememberVersion,
   getUserWorkspacePath,
   joinApiPath,
   normalizeApiPath,
   pathExists,
   readEmptyFolderPaths,
-  removeEmptyFolderPath,
   resolveWorkspacePath,
   WorkspaceError,
   writeEmptyFolderPaths
@@ -44,6 +48,8 @@ type GrepBody = {
   ignoreCase?: unknown;
   glob?: unknown;
   context?: unknown;
+  limit?: unknown;
+  maxPerFile?: unknown;
 };
 
 type ReadQuery = {
@@ -53,6 +59,7 @@ type ReadQuery = {
 };
 
 type ShareBody = {
+  commit?: { message?: string };
   path?: unknown;
 };
 
@@ -79,7 +86,7 @@ type GrepMatch = {
   path: string;
   lineNumber: number;
   line: string;
-  context: {
+  context?: {
     before: LineResult[];
     after: LineResult[];
   };
@@ -123,6 +130,64 @@ export function registerExtensionRoutes(
   db: Database
 ): void {
   const authenticate = makeAuthenticate(config, db);
+  // Handles are short lived, private to the account, and invalidated on restart.
+  const handles = new Map<
+    string,
+    { owner: string; kind: "upload" | "plan" | "export"; archive: Buffer; expires: number }
+  >();
+  function stash(owner: string, kind: "upload" | "plan" | "export", archive: Buffer) {
+    let used = 0;
+    for (const [id, item] of handles) {
+      if (item.expires <= Date.now()) handles.delete(id);
+      else used += item.archive.length;
+    }
+    if (used + archive.length > 64 * 1024 * 1024 || handles.size >= 1024)
+      throw new WorkspaceError("VALIDATION_ERROR", "Temporary archive capacity reached.", 429);
+    const id = randomUUID();
+    handles.set(id, { owner, kind, archive, expires: Date.now() + 15 * 60 * 1000 });
+    return id;
+  }
+  function lookup(owner: string, kind: "upload" | "plan" | "export", id: unknown) {
+    const item = typeof id === "string" ? handles.get(id) : undefined;
+    if (!item || item.owner !== owner || item.kind !== kind || item.expires <= Date.now())
+      throw new WorkspaceError("PATH_NOT_FOUND", "Archive handle is unavailable.", 404);
+    return item.archive;
+  }
+  app.post<{ Body: Buffer }>(
+    "/api/import/upload",
+    { preHandler: [authenticate] },
+    async (req, reply) => {
+      const user = requireCurrentUser(req, reply);
+      if (!user) return;
+      return apiSuccess({ uploadId: stash(user.id, "upload", readZipRequestBody(req.body)) });
+    }
+  );
+  app.post<{ Body: { path?: string } }>(
+    "/api/export",
+    { preHandler: [authenticate] },
+    async (req, reply) => {
+      const user = requireCurrentUser(req, reply);
+      if (!user) return;
+      const workspace = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
+      const id = stash(user.id, "export", await createWorkspaceZip(workspace, req.body?.path));
+      return apiSuccess({
+        url: config.publicBaseUrl.replace(/\/$/, "") + "/api/export/" + id,
+        expiresInSeconds: 900
+      });
+    }
+  );
+  app.get<{ Params: { id: string } }>(
+    "/api/export/:id",
+    { preHandler: [authenticate] },
+    async (req, reply) => {
+      const user = requireCurrentUser(req, reply);
+      if (!user) return;
+      return reply
+        .type("application/zip")
+        .header("Cache-Control", "private, no-store")
+        .send(lookup(user.id, "export", req.params.id));
+    }
+  );
 
   app.addContentTypeParser(
     ["application/zip", "application/x-zip-compressed", "application/octet-stream"],
@@ -144,13 +209,18 @@ export function registerExtensionRoutes(
       const { pattern, limit } = readGlobBody(request.body);
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
       const matcher = createGlobMatcher(pattern);
-      const matches = (await listSearchEntries(userWorkspacePath))
+      const candidates = (await listSearchEntries(userWorkspacePath))
         .filter((entry) => matcher.match(toRelativePath(entry.path)))
-        .sort(compareSearchEntries)
-        .slice(0, limit)
-        .map(({ mtimeMs: _mtimeMs, ...entry }) => entry);
+        .sort(compareSearchEntries);
+      const matches = candidates.slice(0, limit).map(({ mtimeMs, ...entry }) => ({
+        ...entry,
+        modifiedAt: new Date(mtimeMs).toISOString()
+      }));
 
-      return apiSuccess({ matches });
+      return apiSuccess({
+        matches: await describeEntries(userWorkspacePath, matches),
+        truncated: candidates.length > limit
+      });
     }
   );
 
@@ -166,9 +236,7 @@ export function registerExtensionRoutes(
       const grepRequest = readGrepBody(request.body);
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
 
-      return apiSuccess({
-        matches: await grepWorkspace(userWorkspacePath, grepRequest)
-      });
+      return apiSuccess(await grepWorkspace(userWorkspacePath, grepRequest));
     }
   );
 
@@ -190,20 +258,24 @@ export function registerExtensionRoutes(
     }
   );
 
-  app.get("/api/export.zip", { preHandler: [authenticate] }, async (request, reply) => {
-    const user = requireCurrentUser(request, reply);
-    if (!user) {
-      return;
+  app.get<{ Querystring: { path?: string } }>(
+    "/api/export.zip",
+    { preHandler: [authenticate] },
+    async (request, reply) => {
+      const user = requireCurrentUser(request, reply);
+      if (!user) {
+        return;
+      }
+
+      const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
+      return reply
+        .header("content-type", "application/zip")
+        .header("content-disposition", 'attachment; filename="notes.zip"')
+        .send(await createWorkspaceZip(userWorkspacePath, request.query.path));
     }
+  );
 
-    const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
-    return reply
-      .header("content-type", "application/zip")
-      .header("content-disposition", 'attachment; filename="notes.zip"')
-      .send(await createWorkspaceZip(userWorkspacePath));
-  });
-
-  app.post<{ Body: Buffer }>(
+  app.post<{ Body: Buffer | { uploadId: string } }>(
     "/api/import/dry-run",
     { preHandler: [authenticate] },
     async (request, reply) => {
@@ -213,17 +285,16 @@ export function registerExtensionRoutes(
       }
 
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
-      const analysis = await analyzeImport(
-        userWorkspacePath,
-        user.role,
-        readZipRequestBody(request.body)
-      );
+      const archive = Buffer.isBuffer(request.body)
+        ? readZipRequestBody(request.body)
+        : lookup(user.id, "upload", request.body?.uploadId);
+      const analysis = await analyzeImport(userWorkspacePath, user.role, archive);
 
-      return apiSuccess({ plan: analysis.plan });
+      return apiSuccess({ plan: analysis.plan, planId: stash(user.id, "plan", archive) });
     }
   );
 
-  app.post<{ Body: Buffer }>(
+  app.post<{ Body: Buffer | { planId: string } }>(
     "/api/import",
     { preHandler: [authenticate] },
     async (request, reply) => {
@@ -236,7 +307,9 @@ export function registerExtensionRoutes(
       const analysis = await analyzeImport(
         userWorkspacePath,
         user.role,
-        readZipRequestBody(request.body)
+        Buffer.isBuffer(request.body)
+          ? readZipRequestBody(request.body)
+          : lookup(user.id, "plan", request.body?.planId)
       );
 
       if (analysis.plan.conflicts.length > 0) {
@@ -244,6 +317,7 @@ export function registerExtensionRoutes(
       }
 
       await applyImport(userWorkspacePath, analysis);
+      if (!Buffer.isBuffer(request.body)) handles.delete(request.body.planId);
 
       return apiSuccess({
         imported: {
@@ -265,6 +339,17 @@ export function registerExtensionRoutes(
 
       const notePath = readSharePath(request.body);
       const userWorkspacePath = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
+      if (request.body.commit !== undefined) {
+        const message = request.body.commit?.message?.trim();
+        if (!message)
+          throw new WorkspaceError("COMMIT_MESSAGE_REQUIRED", "Commit message is required.");
+        try {
+          await commitWorkspace(userWorkspacePath, message, { paths: [notePath] });
+        } catch (error) {
+          if (!(error instanceof WorkspaceError && error.code === "NO_CHANGES_TO_COMMIT"))
+            throw error;
+        }
+      }
       const commitSha = await assertCommittedNote(userWorkspacePath, notePath);
       const share = await createShare(db, config, user, notePath, commitSha);
 
@@ -282,6 +367,32 @@ export function registerExtensionRoutes(
       shares: await listShares(db, config, user.id)
     });
   });
+
+  app.post<{ Params: ShareParams }>(
+    "/api/shares/:shareId/update",
+    { preHandler: [authenticate] },
+    async (request, reply) => {
+      const user = requireCurrentUser(request, reply);
+      if (!user) return;
+      const params = [request.params.shareId, user.id];
+      const existing = (
+        await db.query<ShareRow>(
+          "select * from shares where id=$1 and user_id=$2 and active=true",
+          params
+        )
+      ).rows[0];
+      if (!existing) throw new WorkspaceError("SHARE_NOT_FOUND", "Share not found.", 404);
+      const workspace = await ensureUserGitWorkspace(config.workspaceRoot, user.id);
+      const head = await getHeadCommitSha(workspace);
+      if (!head || !(await isPathPresentAtHead(workspace, existing.note_path)))
+        throw new WorkspaceError("NOTE_NOT_COMMITTED", "No committed target.", 409);
+      const updated = await db.query<ShareRow>(
+        "update shares set commit_sha=$3 where id=$1 and user_id=$2 and active=true returning *",
+        [...params, head]
+      );
+      return apiSuccess({ share: toShareResponse(config, updated.rows[0]) });
+    }
+  );
 
   app.delete<{ Params: ShareParams }>(
     "/api/shares/:shareId",
@@ -311,6 +422,8 @@ export function registerExtensionRoutes(
 }
 
 function readGlobBody(body: GlobBody | undefined): { pattern: string; limit: number } {
+  if (body && Object.keys(body).some((k) => !["pattern", "glob", "limit"].includes(k)))
+    throw new WorkspaceError("VALIDATION_ERROR", "Unknown glob parameter.");
   const rawPattern = body?.pattern ?? body?.glob ?? "**/*";
   if (typeof rawPattern !== "string" || !rawPattern.trim()) {
     throw new WorkspaceError("VALIDATION_ERROR", "Glob pattern is required.");
@@ -328,7 +441,17 @@ function readGrepBody(body: GrepBody | undefined): {
   ignoreCase: boolean;
   glob?: string;
   context: number;
+  limit: number;
+  maxPerFile: number;
 } {
+  if (
+    body &&
+    Object.keys(body).some(
+      (k) =>
+        !["pattern", "regex", "glob", "ignoreCase", "context", "limit", "maxPerFile"].includes(k)
+    )
+  )
+    throw new WorkspaceError("VALIDATION_ERROR", "Unknown grep parameter.");
   if (!body || typeof body.pattern !== "string" || !body.pattern) {
     throw new WorkspaceError("VALIDATION_ERROR", "Search pattern is required.");
   }
@@ -349,11 +472,13 @@ function readGrepBody(body: GrepBody | undefined): {
       body.glob === undefined
         ? undefined
         : normalizeGlobPattern(readRequiredString(body.glob, "glob")),
+    limit: readInteger(body.limit, 100, 1, 1000, "limit"),
+    maxPerFile: readInteger(body.maxPerFile, 1000, 1, 1000, "maxPerFile"),
     context: readInteger(body.context, 0, 0, 10, "context")
   };
 }
 
-function readReadQuery(query: ReadQuery): { path: string; offset?: number; limit?: number } {
+export function readReadQuery(query: ReadQuery): { path: string; offset?: number; limit?: number } {
   if (typeof query.path !== "string") {
     throw new WorkspaceError("VALIDATION_ERROR", "Path is required.");
   }
@@ -463,6 +588,39 @@ async function listSearchEntries(userWorkspacePath: string): Promise<SearchEntry
   return [...entriesByPath.values()];
 }
 
+export async function describeEntries<T extends { path: string; type: string; children?: T[] }>(
+  workspace: string,
+  entries: T[]
+) {
+  const dirty = await changedPaths(workspace);
+  async function describe(entry: T): Promise<
+    T & {
+      size: number | null;
+      lineCount: number | null;
+      modifiedAt: string | null;
+      committed: boolean;
+    }
+  > {
+    const absolute = resolveWorkspacePath(workspace, entry.path).absolutePath;
+    const info = await stat(absolute).catch((error) => {
+      if (isNodeError(error, "ENOENT")) return null;
+      throw error;
+    });
+    const note = entry.type === "note";
+    return {
+      ...entry,
+      size: note ? (info?.size ?? null) : null,
+      lineCount: note ? splitContentLines(await readFile(absolute, "utf8")).length : null,
+      modifiedAt: info?.mtime.toISOString() ?? null,
+      committed: !dirty.some(
+        (p) => entry.path === "/" || p === entry.path || p.startsWith(entry.path + "/")
+      ),
+      ...(entry.children && { children: await Promise.all(entry.children.map(describe)) })
+    };
+  }
+  return Promise.all(entries.map(describe));
+}
+
 async function scanSearchEntries(
   absoluteFolderPath: string,
   apiFolderPath: string,
@@ -517,53 +675,95 @@ function toRelativePath(apiPath: string): string {
   return normalizeApiPath(apiPath).slice(1);
 }
 
-async function grepWorkspace(
-  userWorkspacePath: string,
-  request: {
-    pattern: string;
-    regex: boolean;
-    ignoreCase: boolean;
-    glob?: string;
-    context: number;
-  }
-): Promise<GrepMatch[]> {
-  const args = ["--json", "--color", "never", "--glob", "**/*.md"];
-  if (!request.regex) {
-    args.push("--fixed-strings");
-  }
-
-  if (request.ignoreCase) {
-    args.push("--ignore-case");
-  }
-
-  if (request.glob) {
-    args.push("--glob", request.glob);
-  }
-
-  args.push(request.pattern, ".");
-
-  let output: string;
-  try {
-    output = await runCommand("rg", args, userWorkspacePath, [0, 1]);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Search failed.";
-    if (message.toLowerCase().includes("glob")) {
-      throw new WorkspaceError("GLOB_INVALID", "Glob pattern is invalid.");
+async function grepWorkspace(userWorkspacePath: string, request: ReturnType<typeof readGrepBody>) {
+  const glob = request.glob ?? "**/*.md";
+  const matcher = createGlobMatcher(glob);
+  const files = (await listSearchEntries(userWorkspacePath))
+    .filter((entry) => entry.type === "note" && matcher.match(toRelativePath(entry.path)))
+    .map((entry) => toRelativePath(entry.path))
+    .sort();
+  const args = ["--json", "--color", "never"];
+  if (!request.regex) args.push("--fixed-strings");
+  if (request.ignoreCase) args.push("--ignore-case");
+  args.push("--", request.pattern);
+  const matches: GrepMatch[] = [];
+  let totalMatches = 0;
+  for (let start = 0; start < files.length; start += 32) {
+    const child = spawn("rg", ["--sort", "path", ...args, ...files.slice(start, start + 32)], {
+      cwd: userWorkspacePath,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let diagnostic = "";
+    child.stderr.on("data", (chunk) => {
+      if (diagnostic.length < 2048) diagnostic += chunk;
+    });
+    const counts = new Map<string, number>();
+    const scan = async () => {
+      for await (const event of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+        for (const match of parseRipgrepMatches(event)) {
+          totalMatches++;
+          const count = counts.get(match.path) ?? 0;
+          if (matches.length >= request.limit || count >= request.maxPerFile) continue;
+          counts.set(match.path, count + 1);
+          const context = request.context
+            ? await readLineContext(
+                userWorkspacePath,
+                match.path,
+                match.lineNumber,
+                request.context
+              )
+            : undefined;
+          matches.push({ ...match, context });
+        }
+      }
+    };
+    try {
+      const [[code]] = await Promise.all([once(child, "close"), scan()]);
+      if (code !== 0 && code !== 1) {
+        if (diagnostic.includes("regex parse error"))
+          throw new WorkspaceError("REGEX_INVALID", "Regular expression is invalid.");
+        throw new Error("Markdown search failed.");
+      }
+    } finally {
+      if (child.exitCode === null) child.kill();
     }
-
-    throw new WorkspaceError("REGEX_INVALID", "Regular expression is invalid.");
   }
-
-  const matches = parseRipgrepMatches(output);
-  return Promise.all(
-    matches.map(async (match) => ({
-      ...match,
-      context:
-        request.context > 0
-          ? await readLineContext(userWorkspacePath, match.path, match.lineNumber, request.context)
-          : { before: [], after: [] }
-    }))
-  );
+  if (!files.length && request.regex) {
+    try {
+      await runCommand("rg", [...args, "/dev/null"], userWorkspacePath, [0, 1]);
+    } catch (error) {
+      if (/regex parse error/i.test(String(error)))
+        throw new WorkspaceError("REGEX_INVALID", "Regular expression is invalid.");
+      throw error;
+    }
+  }
+  const groups = new Map<
+    string,
+    { path: string; fileVersion: string; matches: Omit<GrepMatch, "path">[] }
+  >();
+  for (const { path: matched, ...line } of matches) {
+    let group = groups.get(matched);
+    if (!group) {
+      group = {
+        path: matched,
+        fileVersion: await rememberVersion(
+          userWorkspacePath,
+          matched,
+          await readFile(resolveWorkspacePath(userWorkspacePath, matched).absolutePath, "utf8")
+        ),
+        matches: []
+      };
+      groups.set(matched, group);
+    }
+    group.matches.push(line);
+  }
+  return {
+    files: [...groups.values()],
+    glob,
+    filesScanned: files.length,
+    totalMatches,
+    truncated: totalMatches > matches.length
+  };
 }
 
 function parseRipgrepMatches(output: string): Omit<GrepMatch, "context">[] {
@@ -622,7 +822,7 @@ async function readLineContext(
   return { before, after };
 }
 
-async function readNoteLines(
+export async function readNoteLines(
   userWorkspacePath: string,
   apiPath: string,
   request: { offset?: number; limit?: number }
@@ -633,28 +833,47 @@ async function readNoteLines(
   const allLines = splitContentLines(content);
   const offset = request.offset ?? 1;
   const startIndex = offset - 1;
-  const endIndex = request.limit === undefined ? allLines.length : startIndex + request.limit;
-  const selectedLines = allLines.slice(startIndex, endIndex).map((line, index) => ({
-    lineNumber: offset + index,
-    content: line
-  }));
-
+  const endIndex = startIndex + (request.limit ?? 200);
+  if (offset > Math.max(1, allLines.length))
+    throw new WorkspaceError("VALIDATION_ERROR", "Offset exceeds note length.");
   return {
     path: workspacePath.apiPath,
     content:
-      request.offset === undefined && request.limit === undefined
+      startIndex === 0 && endIndex >= allLines.length
         ? content
-        : selectedLines.map((line) => line.content).join("\n"),
-    fileVersion: getFileVersion(content),
-    lines: selectedLines
+        : allLines.slice(startIndex, endIndex).join("\n"),
+    fileVersion: await rememberVersion(userWorkspacePath, workspacePath.apiPath, content),
+    totalLines: allLines.length,
+    nextOffset: endIndex < allLines.length ? endIndex + 1 : null
   };
 }
 
-async function createWorkspaceZip(userWorkspacePath: string): Promise<Buffer> {
+async function createWorkspaceZip(userWorkspacePath: string, selected = "/"): Promise<Buffer> {
   const zippable: Zippable = {};
-  await addWorkspaceEntriesToZip(userWorkspacePath, "", zippable);
+  const target = resolveWorkspacePath(userWorkspacePath, selected);
+  if (selected === "/") await addWorkspaceEntriesToZip(userWorkspacePath, "", zippable);
+  else {
+    const info = await stat(target.absolutePath).catch((error) => {
+      if (isNodeError(error, "ENOENT"))
+        throw new WorkspaceError("PATH_NOT_FOUND", "Export path not found.", 404);
+      throw error;
+    });
+    if (info.isDirectory()) {
+      zippable[target.relativePath + "/"] = new Uint8Array();
+      await addWorkspaceEntriesToZip(target.absolutePath, target.relativePath, zippable);
+    } else {
+      assertMarkdownNotePath(target.apiPath);
+      zippable[target.relativePath] = await readFile(target.absolutePath);
+    }
+  }
 
   for (const folderPath of await readEmptyFolderPaths(userWorkspacePath)) {
+    if (
+      target.apiPath !== "/" &&
+      target.apiPath !== folderPath &&
+      !folderPath.startsWith(target.apiPath + "/")
+    )
+      continue;
     zippable[`${toRelativePath(folderPath)}/`] ??= new Uint8Array(0);
   }
 
@@ -703,7 +922,15 @@ async function analyzeImport(
 ): Promise<ImportAnalysis> {
   let unzipped: Record<string, Uint8Array>;
   try {
-    unzipped = unzipSync(new Uint8Array(archive));
+    let total = 0;
+    unzipped = unzipSync(new Uint8Array(archive), {
+      filter(entry) {
+        total += entry.originalSize;
+        if (total > 32 * 1024 * 1024)
+          throw new WorkspaceError("VALIDATION_ERROR", "Expanded archive exceeds 32 MiB.");
+        return true;
+      }
+    });
   } catch {
     throw new WorkspaceError("VALIDATION_ERROR", "Zip file is invalid.");
   }
@@ -872,29 +1099,49 @@ async function addWorkspaceImportConflicts(
 }
 
 async function applyImport(userWorkspacePath: string, analysis: ImportAnalysis): Promise<void> {
-  for (const folderPath of analysis.plan.folders) {
-    const workspacePath = resolveWorkspacePath(userWorkspacePath, folderPath);
-    await mkdir(workspacePath.absolutePath, { recursive: true });
-  }
-
-  for (const fileEntry of analysis.fileEntries) {
-    const workspacePath = resolveWorkspacePath(userWorkspacePath, fileEntry.path);
-    await mkdir(path.dirname(workspacePath.absolutePath), { recursive: true });
-    await writeFile(workspacePath.absolutePath, strFromU8(fileEntry.content), "utf8");
-    await removeEmptyFolderPath(userWorkspacePath, getParentApiPath(workspacePath.apiPath));
-  }
-
-  const currentEmptyFolders = new Set(await readEmptyFolderPaths(userWorkspacePath));
-  for (const folderPath of analysis.plan.folders) {
-    const workspacePath = resolveWorkspacePath(userWorkspacePath, folderPath);
-    if (await isPhysicalDirectoryEmpty(workspacePath.absolutePath)) {
-      currentEmptyFolders.add(workspacePath.apiPath);
-    } else {
-      currentEmptyFolders.delete(workspacePath.apiPath);
+  const before = await readEmptyFolderPaths(userWorkspacePath);
+  const empty = new Set(before);
+  const directories = new Set(analysis.plan.folders);
+  for (const entry of [...analysis.plan.folders, ...analysis.plan.files]) {
+    let parent = getParentApiPath(entry);
+    while (parent !== "/") {
+      directories.add(parent);
+      parent = getParentApiPath(parent);
     }
   }
-
-  await writeEmptyFolderPaths(userWorkspacePath, [...currentEmptyFolders]);
+  const createdFolders: string[] = [];
+  const createdFiles: string[] = [];
+  try {
+    for (const folder of [...directories].sort((a, b) => a.length - b.length)) {
+      const location = resolveWorkspacePath(userWorkspacePath, folder).absolutePath;
+      if (!(await pathExists(location))) {
+        await mkdir(location);
+        createdFolders.push(location);
+      }
+    }
+    for (const entry of analysis.fileEntries) {
+      const location = resolveWorkspacePath(userWorkspacePath, entry.path).absolutePath;
+      const handle = await open(location, "wx", 0o600);
+      createdFiles.push(location);
+      try {
+        await handle.writeFile(strFromU8(entry.content), "utf8");
+      } finally {
+        await handle.close();
+      }
+    }
+    for (const folder of directories) {
+      if (
+        await isPhysicalDirectoryEmpty(resolveWorkspacePath(userWorkspacePath, folder).absolutePath)
+      )
+        empty.add(folder);
+      else empty.delete(folder);
+    }
+    await writeEmptyFolderPaths(userWorkspacePath, [...empty]);
+  } catch (error) {
+    for (const file of createdFiles) await rm(file, { force: true });
+    for (const folder of createdFolders.reverse()) await rmdir(folder);
+    throw error;
+  }
 }
 
 async function createShare(
@@ -1052,7 +1299,10 @@ async function getHeadCommitSha(userWorkspacePath: string): Promise<string | und
   }
 }
 
-async function isPathPresentAtHead(userWorkspacePath: string, apiPath: string): Promise<boolean> {
+export async function isPathPresentAtHead(
+  userWorkspacePath: string,
+  apiPath: string
+): Promise<boolean> {
   const workspacePath = resolveWorkspacePath(userWorkspacePath, apiPath);
   try {
     const objectType = (
@@ -1103,15 +1353,6 @@ async function assertExistingFile(absolutePath: string, notFoundMessage: string)
 
     throw error;
   }
-}
-
-function splitContentLines(content: string): string[] {
-  if (!content) {
-    return [];
-  }
-
-  const withoutFinalLineEnding = content.endsWith("\n") ? content.slice(0, -1) : content;
-  return withoutFinalLineEnding.split(/\r?\n/);
 }
 
 function trimLineEnding(value: string): string {

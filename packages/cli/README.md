@@ -40,7 +40,7 @@ Create, replace and edit read Markdown only from stdin. Quote heredoc delimiters
 ```bash
 notes status --json
 notes diff
-notes commit -m "save notes"
+notes commit /docs/a.md -m "save note"
 notes history --json
 notes show '<sha>'
 notes restore --commit '<sha>' --path /docs/a.md --type file
@@ -52,3 +52,5 @@ notes share list --json
 Commit, restore, discard, deletion, import and public sharing change user data or visibility: use them only for the requested operation. Import dry-run does not write data; publishing requires the target note to match its committed version. Other paths can have pending changes. ZIP export does not back up database metadata or Git history.
 
 `notes help` contains the full command syntax. JSON success is wrapped in data and failure in error; version status/diff preserve non-ASCII filenames. See [server README](../../README.md) for deployment and [the skill](../../docs/skills/cloud-notes-cli/SKILL.md) for agent constraints.
+
+Use `--all` for an explicitly workspace-wide commit or discard. Writes return compact receipts by default.

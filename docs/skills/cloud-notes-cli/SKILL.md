@@ -28,8 +28,8 @@ A pending account is not permission to activate it or switch to administrator cr
 For a narrow task, inspect only the relevant state; do not force a full workflow. Before changing a note, read it and locate the exact lines. Use `--json` when parsing non-secret output; success is wrapped in data and failures in error with code/message.
 
 ```bash
-notes tree --json
-notes search grep "target" --json
+notes tree /docs --depth 1 --json
+notes search grep "target" --glob '/docs/**/*.md' --limit 20 --json
 notes search read /docs/a.md --offset 1 --limit 40 --json
 notes note read /docs/a.md --json
 # Substitute the fileVersion from the read above.
@@ -44,22 +44,31 @@ Workspace paths begin with `/`; notes end with `.md`. Quote paths/globs/regexes 
 
 The CLI normally fetches the current fileVersion; `--if-match` explicitly supplies it. For EDIT_CONFLICT, re-read and reconcile the change before retrying. Verify the resulting read or diff; do not overwrite another change blindly.
 
+Use a fileVersion from a grep file group, a paged read, or the previous write. For a literal correction, pipe the exact new text to `notes note replace-text /docs/a.md --old 'old text' --if-match "$version"`; add `--replace-all` for every occurrence. Shell heredocs usually add a trailing newline; use `printf %s 'new text'` when replacing an inline phrase. Write receipts include the new version and changed lines. Use `--return-content` for a complete write response. Long reads default to 200 lines. Follow nextOffset or request `--full`.
+
+For multiple edits against one reviewed version, pass a JSON array on stdin to `note edit --batch`. Each item uses inclusive fromLine/toLine, insertAfter (0 means before line 1), or append:true, plus content. All coordinates refer to the original version. A final newline in a line replacement terminates its last line. Ordinary line editing preserves an existing final newline. For EDIT_CONFLICT, use currentFileVersion and changedRange to reread the affected region. For VERSION_INVALID, obtain a fresh version for that path.
+
+Globs match from the workspace root with optional leading slash. A single star stays within a directory, a double star crosses directories. Inspect filesScanned, totalMatches and truncated. Check installed CLI help when working with an older client or server.
+
 ## Versions, imports and sharing
 
 ```bash
 notes status --json
-notes diff
+notes diff /docs/a.md --format patch
 notes history --json
 notes show '<sha>'
+notes discard /docs/a.md --dry-run --json
 notes import notes.zip --dry-run --json
+notes import --plan-id 'reviewed-plan-id'
 notes share list --json
 ```
 
-- Edits are saved immediately. A commit includes all workspace changes. Review status and commit only when all affected paths belong to the requested commit.
+- Edits are saved immediately. At task completion, review status and commit the intended paths together with `notes commit /docs/a.md -m "Describe the change"`. Use `--all` for an explicitly workspace-wide operation.
 - Before rm, discard, restore or a writing import, verify the account, path and affected state. Use the existing user authorization; ask only when scope is unclear.
 - Discard also removes untracked files and folders. A folder restore replaces its subtree, including removal of current descendants absent from the snapshot.
 - Inspect import dry-run conflicts before the actual import. Do not delete conflicting data merely to make import succeed.
-- Publish only when requested. The target note must match its committed version. Other paths may have pending changes. The public link serves the selected snapshot after later edits.
+- Use `notes note revert /docs/a.md` to restore one committed note. Preview folder restore or removal with `--dry-run`. Untracked content has no committed snapshot.
+- Publish only when requested. The target note must match its committed version. Use `share publish /docs/a.md -m "message"` to commit the target as part of publishing. Use `share update SHARE_ID` to point an existing link at HEAD. Other paths may have pending changes. The public link serves the selected snapshot after later edits.
 - Exported ZIP files contain notes/folders, not a complete account/database/Git backup.
 
 For UNAUTHENTICATED, use an authorized login; for USER_PENDING or FORBIDDEN, explain the access requirement without escalating privileges automatically. For PATH_NOT_FOUND/PATH_ALREADY_EXISTS, inspect and correct the intended path. For NO_CHANGES_TO_COMMIT, stop retrying unchanged state. Use `notes help` for unknown flags instead of guessing.
