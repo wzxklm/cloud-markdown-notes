@@ -13,6 +13,7 @@ export type AppConfig = {
   sessionSecret: string;
   adminUsername: string;
   adminPassword: string;
+  nodeImageApiKey?: string;
   stripeSecretKey?: string;
   stripePriceId?: string;
   stripeWebhookSecret?: string;
@@ -66,6 +67,7 @@ export function loadConfig(): AppConfig {
     sessionSecret,
     adminUsername,
     adminPassword,
+    nodeImageApiKey: process.env.NODEIMAGE_API_KEY,
     stripeSecretKey: process.env.STRIPE_SECRET_KEY,
     stripePriceId: process.env.STRIPE_PRICE_ID,
     stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET,

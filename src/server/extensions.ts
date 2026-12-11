@@ -759,7 +759,7 @@ async function grepWorkspace(userWorkspacePath: string, request: ReturnType<type
   }
   return {
     files: [...groups.values()],
-    glob,
+    glob: "/" + glob,
     filesScanned: files.length,
     totalMatches,
     truncated: totalMatches > matches.length
@@ -835,7 +835,9 @@ export async function readNoteLines(
   const startIndex = offset - 1;
   const endIndex = startIndex + (request.limit ?? 200);
   if (offset > Math.max(1, allLines.length))
-    throw new WorkspaceError("VALIDATION_ERROR", "Offset exceeds note length.");
+    throw new WorkspaceError("VALIDATION_ERROR", "Offset exceeds note length.", 400, {
+      totalLines: allLines.length
+    });
   return {
     path: workspacePath.apiPath,
     content:

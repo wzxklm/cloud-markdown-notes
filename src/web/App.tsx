@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { ApiSuccess } from "../shared/api";
 import type { ApiError, ErrorCode } from "../shared/errors";
 import { LandingPage, BillingPage } from "./PublicPages";
@@ -115,6 +115,10 @@ const errorMessages: Record<ErrorCode | "UNKNOWN", string> = {
   EDIT_CONFLICT: "The note changed on the server. Reload it before saving again.",
   COMMIT_MESSAGE_REQUIRED: "Commit message is required.",
   NO_CHANGES_TO_COMMIT: "There are no changes to commit.",
+  IMAGE_TOO_LARGE: "Image exceeds the upload limit.",
+  IMAGE_DOWNLOAD_FAILED: "Could not read the selected attachment.",
+  IMAGE_UPLOAD_FAILED: "The image host could not complete the upload.",
+  IMAGE_UPLOAD_DISABLED: "Image uploads are not configured.",
   IMPORT_CONFLICT: "The zip import has conflicts.",
   GLOB_INVALID: "The glob pattern is invalid.",
   REGEX_INVALID: "The regular expression is invalid.",
@@ -369,6 +373,10 @@ function WorkspacePage({
   const [tree, setTree] = useState<TreeNode | null>(null);
   const [selectedPath, setSelectedPath] = useState<SelectedPath | null>(null);
   const [selectedNote, setSelectedNote] = useState<Note | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const imageSelection = useRef<{ editor: HTMLTextAreaElement; start: number; end: number; value: string } | null>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const [uploadingImage, setUploadingImage] = useState(false);
   const [editorContent, setEditorContent] = useState("");
   const [status, setStatus] = useState<GitChange[]>([]);
   const [diff, setDiff] = useState("");
@@ -455,6 +463,39 @@ function WorkspacePage({
     setEditorContent("");
     setRestorePath(pathname);
     setMoveFrom(pathname);
+  }
+
+  function rememberImageSelection() {
+    const editor = editorRef.current;
+    imageSelection.current = editor ? { editor, start: editor.selectionStart, end: editor.selectionEnd, value: editor.value } : null;
+  }
+
+  async function insertImage(file: File) {
+    const selection = imageSelection.current;
+    imageSelection.current = null;
+    if (!selectedNote || !selection || uploadingImage) return;
+    const { editor, start, end, value } = selection;
+    setUploadingImage(true);
+    setMessage("");
+    try {
+      const form = new FormData();
+      form.set("image", file);
+      const { markdown } = await apiJson<{ markdown: string }>("/api/images/file", {
+        method: "POST", token, query: { alt: file.name }, rawBody: form
+      });
+      if (editor !== editorRef.current || editor.value !== value) {
+        setMessage("Image uploaded. Copy this Markdown to insert it: " + markdown);
+        return;
+      }
+      setEditorContent(value.slice(0, start) + markdown + value.slice(end));
+      requestAnimationFrame(() => {
+        if (editor !== editorRef.current) return;
+        editor.focus();
+        editor.setSelectionRange(start + markdown.length, start + markdown.length);
+      });
+    } catch (error) {
+      setMessage(toMessage(error));
+    } finally { setUploadingImage(false); }
   }
 
   async function saveNote() {
@@ -774,6 +815,22 @@ function WorkspacePage({
               {hasDirtyEditor && <span className="dirty">Unsaved</span>}
             </div>
             <div className="toolbar-actions">
+              <input ref={imageInput} type="file" hidden aria-label="Image file"
+                accept="image/png,image/jpeg,image/gif,image/webp"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) void insertImage(file);
+                }} />
+              <button disabled={!selectedNote || busy || uploadingImage}
+                title="Upload to NodeImage. Anyone with the image link can view it."
+                onPointerDown={rememberImageSelection}
+                onClick={(event) => {
+                  if (!event.detail || !imageSelection.current) rememberImageSelection();
+                  imageInput.current?.click();
+                }}>
+                {uploadingImage ? "Uploading…" : "Insert image"}
+              </button>
               <button onClick={() => void runAction(refreshWorkspace)} disabled={busy}>
                 Refresh
               </button>
@@ -803,6 +860,9 @@ function WorkspacePage({
               </div>
               <div className="editor-preview">
                 <textarea
+                  key={selectedNote?.path ?? ""}
+                  ref={editorRef}
+                  readOnly={uploadingImage}
                   aria-label="Markdown editor"
                   value={editorContent}
                   onChange={(event) => setEditorContent(event.target.value)}

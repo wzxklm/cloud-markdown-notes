@@ -30,7 +30,7 @@ COPY package*.json ./
 RUN npm install
 
 COPY . .
-RUN npm run build
+RUN npm run build && npm run build:cli
 
 FROM base AS production
 
@@ -39,10 +39,11 @@ RUN npm ci --omit=dev
 
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/dist-node ./dist-node
+COPY --from=build /app/packages/cli/dist/index.js ./packages/cli/dist/index.js
 COPY src/server/migrations ./src/server/migrations
 COPY docker/entrypoint.sh /usr/local/bin/notes-entrypoint
-COPY docker/notes.sh /usr/local/bin/notes
-RUN chmod +x /usr/local/bin/notes-entrypoint /usr/local/bin/notes
+RUN chmod +x /usr/local/bin/notes-entrypoint /app/packages/cli/dist/index.js \
+  && ln -s /app/packages/cli/dist/index.js /usr/local/bin/notes
 
 ENV NODE_ENV=production
 

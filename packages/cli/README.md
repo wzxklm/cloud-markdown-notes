@@ -18,6 +18,13 @@ Replace placeholders in a private terminal. Login takes a password argument; do 
 
 Config defaults to `~/.config/cloud-markdown-notes/config.json`; override with `NOTES_CONFIG_PATH`. URL precedence: `--api-url` → `NOTES_API_URL` → config → `http://localhost:8080`. Token precedence: `--token` → `NOTES_TOKEN` → config. Set the HTTPS URL of your own Notes instance or use the hosted service shown above.
 
+## Upload an image
+
+Image uploads require CLI 0.5.0 or later and a Notes instance with image uploads enabled. Run `notes image upload` on the machine where the file lives.
+
+`notes image upload ./chart.png --alt "Monthly sales"` uploads a local image to the instance's configured NodeImage account and prints ready-to-insert Markdown. Use `--json` for `data.url` and `data.markdown`. Anyone with the image URL can view it. Insert the returned Markdown with the usual note editing command.
+
+
 ## Read and edit
 
 ```bash
@@ -53,7 +60,7 @@ Commit, restore, discard, deletion, import and public sharing change user data o
 
 `notes help` contains the full command syntax. JSON success is wrapped in data and failure in error; version status/diff preserve non-ASCII filenames. See [server README](../../README.md) for deployment and [the skill](../../docs/skills/cloud-notes-cli/SKILL.md) for agent constraints.
 
-Use `--all` for an explicitly workspace-wide commit or discard. Writes return compact receipts by default.
+Use `--all` for an explicitly workspace-wide commit or discard. Writes return compact receipts by default. In JSON output, folder removal and discard report the affected paths and mark previews with `dryRun: true` and completed operations with `dryRun: false`. Deletion receipts identify the target and explain which content can be recovered from history.
 
 ## Publishing
 

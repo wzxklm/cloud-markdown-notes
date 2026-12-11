@@ -50,6 +50,7 @@ Edit `.env.prod`:
 
 - Set `NOTES_IMAGE` to the digest or local tag selected above. Generate separate values for `POSTGRES_PASSWORD`, `SESSION_SECRET`, and `ADMIN_PASSWORD`, for example with `openssl rand -hex 32`. Set the password in `DATABASE_URL` to the same value as `POSTGRES_PASSWORD`.
 - Set `PUBLIC_BASE_URL` and `NOTES_API_URL` to your HTTPS origin. Set `SITE_OPERATOR` and `SUPPORT_EMAIL` for your instance.
+- To enable image uploads, set `NODEIMAGE_API_KEY` to your NodeImage API key. Notes streams uploaded files to NodeImage. The note stores a public image link, including when the note itself is private. Leave the key empty to keep uploads disabled. After changing it on an existing instance, run the Compose `up` command below to apply it.
 - You can leave the Stripe settings empty. To offer subscriptions or one-time top-ups, follow the sandbox instructions below.
 
 ```bash
@@ -59,7 +60,7 @@ dc=(docker compose --env-file .env.prod -f docker/compose.selfhost.yml)
 "${dc[@]}" ps
 ```
 
-Private ChatGPT connection URLs carry a credential in the query string. Configure proxies, error logs and tracing to omit MCP request URLs and query parameters, including on upstream failures.
+Private ChatGPT connection URLs and single-use image upload URLs carry credentials in their query strings. Configure proxies, error logs and tracing to omit query parameters for `/mcp` and `/api/images/file`, including on upstream failures.
 
 Point the reverse proxy at `127.0.0.1:5173` (or your configured web port), preserving the request path and Authorization header. Check the homepage, contact page, and `/api/health`. Run `"${dc[@]}" logs --tail 100` to read logs or `"${dc[@]}" stop` to stop the services. Database and workspace data live under `PROD_HOST_DATA_ROOT`, relative to the Compose file directory. The template uses `docker/runtime/selfhost/`.
 

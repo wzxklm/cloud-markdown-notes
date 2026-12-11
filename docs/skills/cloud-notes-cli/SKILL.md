@@ -23,6 +23,11 @@ Prefer an existing authorized session. When login is needed, `notes auth login '
 
 A pending account is not permission to activate it or switch to administrator credentials. For an authorized administrator task, use `notes admin pending-users` to find the intended user ID, then `notes admin activate <user-id>`.
 
+## Upload an image
+
+`notes image upload ./chart.png --alt "Monthly sales"` uploads a local image to the instance's configured NodeImage account and prints ready-to-insert Markdown. Use `--json` for `data.url` and `data.markdown`. Anyone with the image URL can view it. Insert the returned Markdown with the usual note editing command.
+
+
 ## Read and modify
 
 For a narrow task, inspect only the relevant state; do not force a full workflow. Before changing a note, read it and locate the exact lines. Use `--json` when parsing non-secret output; success is wrapped in data and failures in error with code/message.
@@ -67,7 +72,7 @@ notes share list --json
 - Before rm, discard, restore or a writing import, verify the account, path and affected state. Use the existing user authorization; ask only when scope is unclear.
 - Discard also removes untracked files and folders. A folder restore replaces its subtree, including removal of current descendants absent from the snapshot.
 - Inspect import dry-run conflicts before the actual import. Do not delete conflicting data merely to make import succeed.
-- Use `notes note revert /docs/a.md` to restore one committed note. Preview folder restore or removal with `--dry-run`. Untracked content has no committed snapshot.
+- Use `notes note revert /docs/a.md` to restore one committed note. Preview folder restore or removal with `--dry-run`. For folder removal and discard, inspect `paths` and `dryRun` in the JSON receipt to distinguish preview from execution. Untracked content has no committed snapshot.
 - Publish only when requested. The target note must match its committed version. Use `share publish /docs/a.md -m "message"` to commit the target as part of publishing. Use `share update SHARE_ID` to point an existing link at HEAD. Other paths may have pending changes. The public link serves the selected snapshot after later edits.
 - Exported ZIP files contain notes/folders, not a complete account/database/Git backup.
 

@@ -64,7 +64,7 @@ export function PolicyNotice() {
   );
 }
 
-function LegalLayout({ title, children }: { title: string; children: ReactNode }) {
+function LegalLayout({ title, children, updatedOn = updated }: { title: string; children: ReactNode; updatedOn?: string }) {
   return (
     <div className="legal-site">
       <header className="site-header">
@@ -82,7 +82,7 @@ function LegalLayout({ title, children }: { title: string; children: ReactNode }
       <main className="legal-document">
         <p className="eyebrow">NOTES / INFORMATION</p>
         <h1>{title}</h1>
-        <p className="legal-updated">Last updated: {updated}</p>
+        <p className="legal-updated">Last updated: {updatedOn}</p>
         {children}
       </main>
       <LegalFooter />
@@ -180,7 +180,7 @@ export function TermsPage() {
 
 export function PrivacyPage() {
   return (
-    <LegalLayout title="Privacy Policy">
+    <LegalLayout title="Privacy Policy" updatedOn="11 December 2026">
       <p>
         {legalContact.operator} is responsible for the personal
         data handled by the service as described below. For privacy questions and requests, use the{" "}
@@ -217,6 +217,13 @@ export function PrivacyPage() {
         </a>
         . Notes does not receive or store your full card number. Stripe Managed Payments may use
         Link for transaction support.
+      </p>
+      <p>
+        When you upload an image, Notes streams it to NodeImage. If you insert the image in a note,
+        Notes stores its Markdown link. Your browser loads the image from NodeImage when you view
+        the note. Anyone with the image URL can view it, even when the note is private. Removing
+        the link, deleting the note or unpublishing a share leaves the hosted image accessible
+        through its URL.
       </p>
       <h2>Sharing and access</h2>
       <p>

@@ -321,11 +321,22 @@ export function requireCurrentUser(
 
 // Only the in-process dispatch of an MCP tool may authenticate a personal key.
 export const mcpToolCall = new AsyncLocalStorage<{ user?: AuthenticatedUser }>();
+export const imageUploadTicket = new WeakMap<IncomingMessage, string>();
 const linkCredentials = new WeakMap<IncomingMessage, string>();
 
 // Fastify calls rewriteUrl before routing or logging, including for unsupported methods.
 export function redactMcpUrl(raw: IncomingMessage & { originalUrl?: string }): string {
   const url = raw.url ?? "/";
+  if (url.startsWith("/api/images/file?")) {
+    const params = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+    const tokens = params.getAll("ticket");
+    if (tokens.length) {
+      imageUploadTicket.set(raw, tokens.length === 1 ? tokens[0] : "");
+      params.delete("ticket");
+      raw.originalUrl = "/api/images/file";
+      return raw.originalUrl + (params.size ? "?" + params : "");
+    }
+  }
   if (!url.startsWith("/mcp?")) return url;
   raw.originalUrl = "/mcp";
   const links = new URLSearchParams(url.slice("/mcp?".length)).getAll("link");

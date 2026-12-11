@@ -24,7 +24,7 @@ In the same Bash shell, use `"${dc[@]}" logs --tail 100` to inspect logs, `"${dc
 | Credentials, public URL, and Stripe settings | `.env.prod` |
 | Image and database backups | `backups/` |
 
-The application image is `local/notes:0.4.0`. Production Compose also pins the database image and sets `pull_policy: never` for both services. To restore the images, load the application archive at `backups/notes-0.4.0-20261209T141103Z/release-image.tar.gz` and the database image from `backups/mcp-keys-20261122T062724Z/rollback-images.tar.gz` using `gzip -dc <archive> | docker image load`. Take a consistent backup before updating the Compose image reference.
+The application image is `local/notes:0.5.0`. Production Compose also pins the database image and sets `pull_policy: never` for both services. To restore the images, load the application archive at `backups/notes-0.5.0-20261211T145918Z-01h1ytu8/release-image.tar.gz` and the database image from `backups/mcp-keys-20261122T062724Z/rollback-images.tar.gz` using `gzip -dc <archive> | docker image load`. Take a consistent backup before updating the Compose image reference.
 
 Startup runs database migrations before the API and web services. The web service proxies `/api/*` and `/mcp` to the API and serves the SPA entry point for client-side routes.
 
@@ -33,6 +33,8 @@ Keep production credentials in the private `.env.prod` file. Preserve it when up
 Before enabling private ChatGPT connection URLs, configure the Notes proxy to omit query parameters from access logs and suppress request URLs in errors for the exact `/mcp` location. Nginx upstream failures can include the original request even when the access log uses `$uri`. Verify both paths with a dummy query value.
 
 For a host migration, prepare Nginx, DNS, certificates, and firewall settings as well as the application data. The VPS backup procedure is in `/root/README.md` on the host.
+
+Image uploads use `NODEIMAGE_API_KEY` from the private `.env.prod`. The host CLI bundle is archived alongside the app image as `cli.release.mjs`.
 
 ## Backup and recovery
 

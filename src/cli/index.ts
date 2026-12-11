@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import * as fs from "node:fs";
 import { realpathSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -337,6 +338,7 @@ function printHelp(io: CliIo): void {
   notes search glob <pattern>
   notes search grep <pattern> [--regex] [--ignore-case] [--glob pattern] [--limit n] [--max-per-file n]
   notes search read <path> [--offset n] [--limit n]
+  notes image upload <local-file> [--alt <description>] [--json]
   notes import file.zip [--dry-run | --upload]
   notes import --plan-id <id>
   notes export -o notes.zip [--path /folder]
@@ -678,6 +680,24 @@ async function executeCommand(
 
   if (scope === "search") {
     return handleSearchCommand(action, rest, options);
+  }
+
+  if (scope === "image" && action === "upload") {
+    const parsed = parseCommandArgs(rest);
+    assertAllowedFlags(parsed, ["alt"]);
+    const [filePath] = parsed.positionals;
+    requireString(filePath, "Image file path is required.");
+    if (parsed.positionals.length !== 1) throw new Error("Specify one image file.");
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size > 100 * 1024 * 1024)
+      throw new Error("Select an image file up to 100 MiB.");
+    const form = new FormData();
+    const file = fs.openAsBlob ? await fs.openAsBlob(filePath) : new Blob([new Uint8Array(await readFile(filePath))]);
+    form.set("image", file, path.basename(filePath));
+    const result = await apiRequest<ApiSuccess<{ url: string; markdown: string }>>(options, "/api/images/file", {
+      method: "POST", query: { alt: stringFlag(parsed, "alt") ?? path.basename(filePath) }, rawBody: form
+    });
+    return { raw: result, human: result.data.markdown };
   }
 
   if (scope === "import") {

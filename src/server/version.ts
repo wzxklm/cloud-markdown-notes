@@ -173,7 +173,7 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
       rejectUnknown(request.body, ["all", "paths", "dryRun"]);
       const selected = await readScope(userWorkspacePath, request.body);
       const paths = await changedPaths(userWorkspacePath, selected);
-      if (request.body.dryRun === true) return apiSuccess({ paths });
+      if (request.body.dryRun === true) return apiSuccess({ ok: true, paths, dryRun: true });
       if (request.body.dryRun !== undefined && request.body.dryRun !== false)
         throw new WorkspaceError("VALIDATION_ERROR", "dryRun must be boolean.");
       const headFolders = await readEmptyFolderPathsFromCommit(userWorkspacePath, "HEAD");
@@ -199,7 +199,7 @@ export function registerVersionRoutes(app: FastifyInstance, config: AppConfig, d
           }
         }
       }
-      return apiSuccess({ ok: true, paths });
+      return apiSuccess({ ok: true, paths, dryRun: false });
     }
   );
 
@@ -516,7 +516,10 @@ function diffOptions(query: ShowQuery) {
   const paths = filter.includes("/") ? [] : filter.map((p) => p.slice(1));
   return {
     format,
-    options: format === "stat" ? ["--stat"] : format === "names" ? ["--name-only"] : ["--patch"],
+    options:
+      format === "stat"
+        ? ["--numstat", "-z", "--shortstat"]
+        : ["--patch", "--src-prefix=/", "--dst-prefix=/"],
     paths,
     maxBytes: integerOption(query.maxBytes, 65536, 1048576)
   };
@@ -544,7 +547,10 @@ async function boundedGitDiff(cwd: string, args: string[], budget: number, allow
     stdio: ["ignore", "pipe", "ignore"]
   });
   const chunks: Buffer[] = [];
-  let remaining = budget + 4;
+  // A numstat rename stores its counts before two Linux paths (up to 4096 bytes each).
+  // Read the complete boundary record before formatting and clipping the displayed text.
+  const isStat = args.includes("--numstat");
+  let remaining = budget + (isStat ? 2 * 4096 + 64 : 4);
   child.stdout.on("data", (data: Buffer) => {
     if (remaining > 0) {
       const part = data.subarray(0, remaining);
@@ -554,7 +560,33 @@ async function boundedGitDiff(cwd: string, args: string[], budget: number, allow
   });
   const [code] = await once(child, "close");
   if (!allowed.includes(code)) throw new Error("Unable to read Git differences.");
-  return Buffer.concat(chunks).toString("utf8");
+  const output = Buffer.concat(chunks).toString("utf8");
+  if (isStat) return formatDiffStat(output);
+  // Git applies the requested prefixes to patch headers but omits them in rename/copy metadata.
+  return output.replace(/^(rename from |rename to |copy from |copy to )("?)/gm, "$1$2/");
+}
+
+// With -z, Git separates paths with NUL. Renames have an empty path followed by both names.
+function formatDiffStat(output: string) {
+  const fields = output.split("\0");
+  const lines: string[] = [];
+  for (let i = 0; i < fields.length; i++) {
+    const record = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(fields[i]);
+    if (!record) {
+      // The trailing field holds Git's shortstat summary (or a partial record at the byte limit).
+      if (fields[i]) lines.push(fields[i]);
+      continue;
+    }
+    const [, added, removed, path] = record;
+    let label = "/" + path;
+    if (!path && i + 1 < fields.length) {
+      const from = fields[++i];
+      const to = fields[++i] ?? "";
+      label = from === "/dev/null" ? "/dev/null => /" + to : "/" + from + " => /" + to;
+    }
+    lines.push(label + " | " + (added === "-" ? "binary" : "+" + added + " -" + removed));
+  }
+  return lines.join("\n");
 }
 
 async function getGitDiff(userWorkspacePath: string, query: ShowQuery): Promise<string> {
@@ -669,7 +701,7 @@ async function commitFiles(workspace: string, sha: string, paths: string[]) {
 }
 async function getGitCommitDetail(userWorkspacePath: string, commitSha: string, query: ShowQuery) {
   const { options, paths, maxBytes, format } = diffOptions(query);
-  const [metadata, diff] = await Promise.all([
+  const [metadata, files, diff] = await Promise.all([
     runGit(userWorkspacePath, [
       "show",
       "--no-patch",
@@ -677,11 +709,14 @@ async function getGitCommitDetail(userWorkspacePath: string, commitSha: string, 
       "--pretty=format:%H%x00%cI%x00%s",
       commitSha
     ]),
-    boundedGitDiff(
-      userWorkspacePath,
-      ["show", "--format=", ...options, "--find-renames", commitSha, "--", ...paths],
-      maxBytes
-    )
+    commitFiles(userWorkspacePath, commitSha, paths),
+    format === "names"
+      ? ""
+      : boundedGitDiff(
+          userWorkspacePath,
+          ["show", "--format=", ...options, "--find-renames", commitSha, "--", ...paths],
+          maxBytes
+        )
   ]);
   const [sha, committedAt, message] = metadata.split("\0");
 
@@ -691,9 +726,12 @@ async function getGitCommitDetail(userWorkspacePath: string, commitSha: string, 
       message,
       committedAt
     },
-    ...clip(diff.trimEnd(), maxBytes),
+    ...clip(
+      format === "names" ? files.map((file) => file.path).join("\n") : diff.trimEnd(),
+      maxBytes
+    ),
     format,
-    files: await commitFiles(userWorkspacePath, commitSha, paths)
+    files
   };
 }
 

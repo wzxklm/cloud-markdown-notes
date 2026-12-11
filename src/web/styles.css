@@ -341,10 +341,14 @@ label {
 .markdown-preview {
   min-width: 0;
   min-height: 0;
-  height: 100%;
   border: 1px solid #d5dcdf;
   border-radius: 8px;
   background: #ffffff;
+}
+
+.editor-preview textarea,
+.editor-preview .markdown-preview {
+  height: 100%;
 }
 
 .markdown-preview {
@@ -668,7 +672,7 @@ label {
   }
 
   .editor-preview textarea,
-  .markdown-preview {
+  .editor-preview .markdown-preview {
     height: 360px;
   }
 }

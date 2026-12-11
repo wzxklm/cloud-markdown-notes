@@ -12,6 +12,7 @@ services:
       WEB_PORT: ${WEB_PORT:-5173}
       DATABASE_URL: postgres://${POSTGRES_USER:-notes}:${POSTGRES_PASSWORD:-notes}@db:5432/${POSTGRES_DB:-notes}
       NOTES_API_URL: http://app:${API_PORT:-3000}
+      NODEIMAGE_API_KEY: ${NODEIMAGE_API_KEY:-}
       WORKSPACE_ROOT: /data/workspaces
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:5173}
       SESSION_SECRET: ${SESSION_SECRET:-change-me}

@@ -52,6 +52,7 @@ echo "$image"
 
 - 填入上一步确定的 `NOTES_IMAGE`。分别设置 `POSTGRES_PASSWORD`、`SESSION_SECRET` 和 `ADMIN_PASSWORD`，可用 `openssl rand -hex 32` 生成。同步替换 `DATABASE_URL` 中的数据库密码。
 - 将 `PUBLIC_BASE_URL` 和 `NOTES_API_URL` 设为自己的 HTTPS 站点，填写 `SITE_OPERATOR` 和 `SUPPORT_EMAIL`。
+- 如需启用图片上传，在 `.env.prod` 中设置图床密钥 `NODEIMAGE_API_KEY`。Notes 将图片流式转传给 NodeImage，笔记中保存公开图片链接。即使笔记是私有的，持有图片直链的人也能查看。密钥留空时上传功能关闭。在已有实例上更换密钥后，运行下方 Compose 启动命令使配置生效。
 - Stripe 配置可以留空；需要订阅或一次性充值时，再按下文配置。
 
 ```bash
@@ -61,7 +62,7 @@ dc=(docker compose --env-file .env.prod -f docker/compose.selfhost.yml)
 "${dc[@]}" ps
 ```
 
-ChatGPT 专用连接的查询参数含凭据。反向代理、错误日志和链路追踪必须省略 MCP 请求的完整 URL 和查询参数，包括上游故障时的请求。
+ChatGPT 专用连接和一次性图片上传地址的查询参数均含凭据。配置反向代理、错误日志和链路追踪时，对 `/mcp` 和 `/api/images/file` 省略查询参数，包括上游故障时的请求。
 
 反代到 `127.0.0.1:5173`（若改过 Web 端口则相应调整），保留请求路径和 Authorization 头。访问首页、联系页面与 `/api/health`。日常日志用 `"${dc[@]}" logs --tail 100`，停止用 `"${dc[@]}" stop`。数据库与工作区位于相对于 Compose 文件目录的 `PROD_HOST_DATA_ROOT`，按模板默认为 `docker/runtime/selfhost/`。
 

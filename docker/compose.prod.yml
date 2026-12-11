@@ -1,13 +1,14 @@
 name: notes-prod
 services:
   app:
-    image: local/notes:0.4.0
+    image: local/notes:0.5.0
     environment:
       APP_ENV: production
       API_PORT: 3000
       WEB_PORT: 5173
       DATABASE_URL: postgres://${POSTGRES_USER:-notes}:${POSTGRES_PASSWORD:-replace-me}@db:5432/${POSTGRES_DB:-notes}
       NOTES_API_URL: http://app:3000
+      NODEIMAGE_API_KEY: ${NODEIMAGE_API_KEY:-}
       WORKSPACE_ROOT: /data/workspaces
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:5173}
       SESSION_SECRET: ${SESSION_SECRET:-replace-me}

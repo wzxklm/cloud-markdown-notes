@@ -24,6 +24,8 @@ import {
   WorkspaceError
 } from "./workspace";
 
+const deletionWarning = "Deleted uncommitted content cannot be recovered from version history.";
+
 type PathBody = {
   path?: unknown;
 };
@@ -228,18 +230,23 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
 
       if (request.query.dryRun !== undefined && !["true", "false"].includes(request.query.dryRun))
         throw new WorkspaceError("VALIDATION_ERROR", "Invalid dryRun.");
-      if (request.query.dryRun === "true") {
-        const paths: string[] = [];
-        async function collect(folder: string) {
-          paths.push(folder);
-          for (const entry of await readMergedFolderEntries(userWorkspacePath, folder)) {
-            if (entry.type === "folder") await collect(entry.path);
-            else paths.push(entry.path);
-          }
+      const paths: string[] = [];
+      async function collect(folder: string) {
+        paths.push(folder);
+        for (const entry of await readMergedFolderEntries(userWorkspacePath, folder)) {
+          if (entry.type === "folder") await collect(entry.path);
+          else paths.push(entry.path);
         }
-        await collect(folderPath);
-        return apiSuccess({ paths });
       }
+      await collect(folderPath);
+      const receipt = {
+        ok: true,
+        path: folderPath,
+        paths,
+        dryRun: request.query.dryRun === "true",
+        warning: deletionWarning
+      };
+      if (receipt.dryRun) return apiSuccess(receipt);
       if (await physicalPathExists(workspacePath.absolutePath)) {
         await rm(workspacePath.absolutePath, { recursive: true, force: true });
       }
@@ -249,7 +256,7 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
       });
       await refreshEmptyFolderRecord(userWorkspacePath, getParentApiPath(workspacePath.apiPath));
 
-      return apiSuccess({ ok: true });
+      return apiSuccess(receipt);
     }
   );
 
@@ -406,7 +413,8 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
         await checkVersion(
           userWorkspacePath,
           await readExistingNote(userWorkspacePath, fromPath),
-          readIfMatch(request.body.ifMatch)
+          readIfMatch(request.body.ifMatch),
+          "Review the current note before retrying the move."
         );
       await assertParentFolderExists(userWorkspacePath, toWorkspacePath.apiPath);
 
@@ -453,12 +461,19 @@ export function registerContentRoutes(app: FastifyInstance, config: AppConfig, d
         await checkVersion(
           userWorkspacePath,
           await readExistingNote(userWorkspacePath, notePath),
-          readIfMatch(request.query.ifMatch)
+          readIfMatch(request.query.ifMatch),
+          "Review the current note before retrying deletion."
         );
       await rm(workspacePath.absolutePath, { force: true });
       await refreshEmptyFolderRecord(userWorkspacePath, getParentApiPath(workspacePath.apiPath));
 
-      return apiSuccess({ ok: true });
+      return apiSuccess({
+        ok: true,
+        path: notePath,
+        paths: [notePath],
+        dryRun: false,
+        warning: deletionWarning
+      });
     }
   );
 }
@@ -518,7 +533,12 @@ function readIfMatch(ifMatch: unknown): string {
   return ifMatch;
 }
 
-async function checkVersion(workspace: string, note: NoteResponse, expected: string) {
+async function checkVersion(
+  workspace: string,
+  note: NoteResponse,
+  expected: string,
+  conflictMessage = "Read the changed range and reconcile the edit."
+) {
   const versions = path.join(workspace, ".git", "notes-versions", getFileVersion(note.path));
   const hashes = splitContentLines(note.content).map(getFileVersion);
   if (expected !== note.fileVersion) {
@@ -540,16 +560,11 @@ async function checkVersion(workspace: string, note: NoteResponse, expected: str
       old[old.length - 1 - suffix] === hashes[hashes.length - 1 - suffix]
     )
       suffix++;
-    throw new WorkspaceError(
-      "EDIT_CONFLICT",
-      "Read the changed range and reconcile the edit.",
-      409,
-      {
-        currentFileVersion: note.fileVersion,
-        totalLines: hashes.length,
-        changedRange: { fromLine: start + 1, toLine: hashes.length - suffix }
-      }
-    );
+    throw new WorkspaceError("EDIT_CONFLICT", conflictMessage, 409, {
+      currentFileVersion: note.fileVersion,
+      totalLines: hashes.length,
+      changedRange: { fromLine: start + 1, toLine: hashes.length - suffix }
+    });
   }
   await rememberVersion(workspace, note.path, note.content);
 }

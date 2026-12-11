@@ -8,7 +8,13 @@ let requestId = 0;
 
 type RpcResult = {
   serverInfo?: { name: string };
-  tools?: { name: string }[];
+  instructions?: string;
+  capabilities?: { tools: { listChanged: boolean } };
+  tools?: {
+    name: string;
+    description: string;
+    inputSchema: { properties: Record<string, { type: string }> };
+  }[];
   content?: { text: string }[];
   isError?: boolean;
 };
@@ -49,10 +55,21 @@ async function main(): Promise<void> {
   const initialized = await rpc("initialize", { protocolVersion: "2025-03-26" });
   assert.equal(initialized.result?.serverInfo?.name, "cloud-markdown-notes");
 
+  assert.equal(initialized.result?.capabilities?.tools.listChanged, true);
+  assert.match(initialized.result?.instructions ?? "", /absolute workspace paths/);
   const listed = await rpc("tools/list");
+  for (const entry of listed.result?.tools ?? [])
+    assert.equal(entry.description.match(/\bReturns\b/gi)?.length, 1, entry.name);
   const names = new Set((listed.result?.tools ?? []).map((entry: { name: string }) => entry.name));
   for (const name of ["tree", "note_create", "note_read", "search_glob", "version_commit"]) {
     assert.ok(names.has(name), `MCP tool ${name} is missing`);
+  }
+
+  for (const name of ["version_commit", "version_discard"]) {
+    const properties = listed.result?.tools?.find((entry) => entry.name === name)?.inputSchema
+      .properties;
+    assert.equal(properties?.paths?.type, "array");
+    assert.equal(properties?.all?.type, "boolean");
   }
 
   const unauthorized = await tool("tree", {});
@@ -125,6 +142,53 @@ async function main(): Promise<void> {
     assert.equal((await linked(path, "initialize")).status, 401);
   }
   assert.equal((await linked(laptop.linkPath, "initialize", {}, token)).status, 401);
+  const webUrl = new URL(laptop.linkPath, process.env.WEB_BASE_URL ?? mcpUrl);
+  const eventHeaders = { accept: "text/event-stream" };
+  async function firstFrame(url: URL, headers: Record<string, string>) {
+    const controller = new AbortController();
+    try {
+      const response = await fetch(url, {
+        headers,
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
+      });
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let frame = "";
+      while (!frame.includes("\n\n")) {
+        const { done, value } = await reader.read();
+        assert.ok(!done, "MCP notification stream closed before the first frame");
+        frame += value;
+      }
+      return frame.split("\n\n")[0];
+    } finally {
+      controller.abort();
+    }
+  }
+  const initialFrame = await firstFrame(webUrl, eventHeaders);
+  const cursor = /^id: (.+)$/m.exec(initialFrame)![1];
+  const change = { jsonrpc: "2.0", method: "notifications/tools/list_changed" };
+  assert.deepEqual(JSON.parse(/^data: (.+)$/m.exec(initialFrame)![1]), change);
+  assert.equal(await firstFrame(webUrl, { ...eventHeaders, "last-event-id": cursor }), ": current");
+  const oldCursor = cursor.split(".")[0] + "." + "0".repeat(64);
+  const renewed = await firstFrame(webUrl, { ...eventHeaders, "last-event-id": oldCursor });
+  assert.deepEqual(JSON.parse(/^data: (.+)$/m.exec(renewed)![1]), change);
+  assert.ok(/^id: (.+)$/m.exec(renewed)![1].endsWith(cursor.slice(cursor.indexOf("."))));
+  assert.match(
+    await firstFrame(new URL(mcpUrl), {
+      ...eventHeaders,
+      authorization: "Bearer " + laptop.secret
+    }),
+    /notifications\/tools\/list_changed/
+  );
+  assert.equal((await fetch(mcpUrl, { headers: eventHeaders })).status, 401);
+  assert.equal(
+    (await fetch(webUrl, { headers: { ...eventHeaders, origin: "https://other.invalid" } })).status,
+    403
+  );
+  assert.equal((await fetch(webUrl, { headers: { accept: "application/json" } })).status, 406);
+
   const linkToken = new URL(laptop.linkPath, mcpUrl).searchParams.get("link")!;
   assert.equal((await api("/auth/me", "GET", linkToken)).status, 401);
   assert.equal((await tool("tree", {}, linkToken)).isError, true);
@@ -169,6 +233,7 @@ async function main(): Promise<void> {
   assert.equal((await api("/mcp-keys/" + laptop.key.id, "DELETE", session)).status, 200);
   assert.equal((await tool("tree", {}, laptop.secret)).isError, true);
   assert.equal((await linked(laptop.linkPath, "tools/call", readParams)).status, 401);
+  assert.equal((await fetch(webUrl, { headers: eventHeaders })).status, 401);
   assert.equal((await linked(desktop.linkPath, "tools/call", readParams)).status, 200);
   assert.equal((await api("/auth/logout", "POST", session, {})).status, 200);
   assert.match(text(await tool("note_read", { path: "/private.md" }, desktop.secret)), /user only/);
@@ -181,6 +246,7 @@ async function main(): Promise<void> {
   assert.match(text(read), /MCP test/);
   const search = await tool("search_grep", { pattern: "MCP test" }, token);
   assert.match(text(search), /MCP test/);
+  assert.equal(JSON.parse(text(search)).data.glob, "/**/*.md");
   const excluded = await tool("search_grep", { pattern: "MCP test", glob: "/missing/*.md" }, token);
   assert.equal(JSON.parse(text(excluded)).data.filesScanned, 0);
   const invoke = async (name: string, args: Record<string, unknown>) => {
@@ -197,6 +263,7 @@ async function main(): Promise<void> {
       [path]
     );
     assert.equal(filtered.filesScanned, 1);
+    assert.equal(filtered.glob, path);
   }
   const version = JSON.parse(text(created)).data.note.fileVersion;
   const edited = await invoke("note_replace_text", {
@@ -212,6 +279,29 @@ async function main(): Promise<void> {
     token
   );
   assert.equal(JSON.parse(text(stale)).error.currentFileVersion, edited.note.fileVersion);
+  const conflict = await tool("note_delete", { path, ifMatch: version }, token);
+  const deleteError = JSON.parse(text(conflict)).error;
+  assert.equal(deleteError.code, "EDIT_CONFLICT");
+  assert.match(deleteError.message, /before retrying deletion/);
+  assert.equal(deleteError.currentFileVersion, edited.note.fileVersion);
+  for (const invalid of [
+    { edits: [{}] },
+    { edits: [] },
+    { edits: [{ append: true }] },
+    { edits: [{ content: "x" }] },
+    { edits: [{ append: true, insertAfter: 0, content: "x" }] },
+    { edits: [{ insertAfter: -1, content: "x" }] },
+    { insertAfter: -1, content: "x" },
+    { append: true, fromLine: 1, content: "x" },
+    { edits: [{ append: true, content: "x" }], content: "x" }
+  ]) {
+    const response = await rpc(
+      "tools/call",
+      { name: "note_edit", arguments: { path, ifMatch: edited.note.fileVersion, ...invalid } },
+      token
+    );
+    assert.equal(response.error?.code, -32602);
+  }
   const batch = await invoke("note_edit", {
     path,
     ifMatch: edited.note.fileVersion,
@@ -224,16 +314,44 @@ async function main(): Promise<void> {
   assert.equal(batch.note.content, "intro\n# agent test\nend\n");
   assert.equal((await tool("version_discard", {}, token)).isError, true);
   assert.equal((await tool("version_commit", { message: "missing scope" }, token)).isError, true);
+  const beforeStatus = await invoke("version_status", {});
+  const beforeHistory = await invoke("version_history", { limit: 1 });
+  for (const name of ["version_commit", "version_discard"]) {
+    const required = name === "version_commit" ? { message: "Invalid scope" } : {};
+    const invalid: [Record<string, unknown>, RegExp][] = [
+      [{ paths: JSON.stringify([path]) }, /paths must be a JSON array/],
+      [{ paths: path }, /paths must be a JSON array/],
+      [{ paths: [[path]] }, /paths\[0\]/],
+      [{ paths: [{ path: [path], fileVersion: batch.note.fileVersion }] }, /paths\[0\]/],
+      [{ all: "true" }, /all must be a JSON boolean/],
+      [{ paths: [path], all: "false" }, /all must be a JSON boolean/]
+    ];
+    if (name === "version_discard")
+      invalid.push([{ paths: [draft], dryRun: "false" }, /dryRun must be a JSON boolean/]);
+    for (const [scope, expected] of invalid) {
+      const bad = await rpc("tools/call", { name, arguments: { ...required, ...scope } }, token);
+      assert.equal(bad.error?.code, -32602);
+      assert.match(bad.error.message, expected);
+    }
+    const relative = await tool(name, { ...required, paths: [path.slice(1)] }, token);
+    assert.equal(JSON.parse(text(relative)).error.code, "PATH_INVALID");
+  }
+  assert.deepEqual(await invoke("version_status", {}), beforeStatus);
+  assert.deepEqual(await invoke("version_history", { limit: 1 }), beforeHistory);
+  assert.ok((await invoke("version_discard", { all: true, dryRun: true })).paths.includes(draft));
+
   const committed = await invoke("version_commit", {
     message: "Scoped commit",
     paths: [{ path, fileVersion: batch.note.fileVersion }]
   });
   assert.deepEqual(committed.files, [path]);
-  assert.deepEqual((await invoke("version_discard", { paths: [draft], dryRun: true })).paths, [
-    draft
-  ]);
+  const discardPreview = await invoke("version_discard", { paths: [draft], dryRun: true });
+  assert.deepEqual(discardPreview, { paths: [draft], ok: true, dryRun: true });
   assert.equal((await invoke("note_read", { path: draft })).note.content, "MCP test");
-  await invoke("version_discard", { paths: [draft] });
+  assert.deepEqual(await invoke("version_discard", { paths: [draft] }), {
+    ...discardPreview,
+    dryRun: false
+  });
   assert.equal((await tool("note_read", { path: draft }, token)).isError, true);
 
   const literal = await invoke("note_replace", {
@@ -241,6 +359,22 @@ async function main(): Promise<void> {
     content: "same\nsame\n",
     ifMatch: batch.note.fileVersion
   });
+  for (const format of ["names", "stat", "patch"]) {
+    const diff = await invoke("version_diff", { paths: [path], format });
+    const { show } = await invoke("version_show", {
+      paths: [path],
+      commit: committed.commit.sha,
+      format
+    });
+    for (const result of [diff, show]) {
+      if (format === "patch") assert.ok(result.diff.includes("+++ " + path));
+      else if (format === "stat") assert.ok(result.diff.startsWith(path + " | "));
+      else assert.equal(result.diff, path);
+    }
+    const short = await invoke("version_diff", { paths: [path], format, maxBytes: 3 });
+    assert.equal(short.diff, diff.diff.slice(0, 3));
+    assert.equal(short.truncated, true);
+  }
   const base = { path, ifMatch: literal.note.fileVersion, newText: "edited" };
   for (const oldText of ["", "absent", "same"])
     assert.equal((await tool("note_replace_text", { ...base, oldText }, token)).isError, true);
@@ -323,7 +457,11 @@ async function main(): Promise<void> {
     (await invoke("search_read", { path: longPath, offset: 201 })).note.content,
     "201\n202\n203\n204\n205"
   );
-  assert.equal((await tool("search_read", { path: longPath, offset: 206 }, token)).isError, true);
+  for (const name of ["note_read", "search_read"]) {
+    const response = await tool(name, { path: longPath, offset: 206 }, token);
+    assert.equal(response.isError, true);
+    assert.equal(JSON.parse(text(response)).error.totalLines, 205);
+  }
   assert.equal(
     (await invoke("version_status", { paths: [longPath] })).changes[0].firstUncommittedAt !== null,
     true
@@ -340,7 +478,23 @@ async function main(): Promise<void> {
     body: await bytes.arrayBuffer()
   });
   const handle = (await up.json()).data.uploadId;
-  await invoke("note_delete", { path: longPath, ifMatch: first.note.fileVersion });
+  const deleted = await invoke("note_delete", { path: longPath, ifMatch: first.note.fileVersion });
+  assert.equal(deleted.path, longPath);
+  assert.deepEqual(deleted.paths, [longPath]);
+  assert.match(deleted.warning, /uncommitted content cannot be recovered/);
+  const folder = path + "-dir";
+  await invoke("folder_create", { path: folder });
+  await invoke("note_create", { path: folder + "/新 note.md", content: "draft" });
+  const folderPreview = await invoke("folder_delete", { path: folder, dryRun: true });
+  assert.equal(folderPreview.dryRun, true);
+  assert.deepEqual(folderPreview.paths, [folder, folder + "/新 note.md"]);
+  assert.match(folderPreview.warning, /uncommitted content cannot be recovered/);
+  assert.equal((await invoke("note_read", { path: folder + "/新 note.md" })).note.content, "draft");
+  assert.deepEqual(await invoke("folder_delete", { path: folder }), {
+    ...folderPreview,
+    dryRun: false
+  });
+  assert.equal((await tool("note_read", { path: folder + "/新 note.md" }, token)).isError, true);
   const plan = await invoke("import_dry_run", { uploadId: handle });
   assert.equal(plan.plan.conflicts.length, 0);
   await invoke("note_create", { path: longPath, content: "later" });
@@ -354,6 +508,17 @@ async function main(): Promise<void> {
     dryRun: true
   });
   assert.deepEqual(preview.paths, [longPath]);
+  const movedPath = path.replace(".md", " moved 中文.md");
+  await invoke("note_move", { fromPath: longPath, toPath: movedPath });
+  const moved = await invoke("version_commit", {
+    paths: [longPath, movedPath],
+    message: "Move note"
+  });
+  const movedStat = await invoke("version_show", { commit: moved.commit.sha, format: "stat" });
+  assert.ok(movedStat.show.diff.includes(longPath + " => " + movedPath));
+  const movedPatch = await invoke("version_show", { commit: moved.commit.sha, format: "patch" });
+  assert.ok(movedPatch.show.diff.includes("rename from " + longPath));
+  assert.ok(movedPatch.show.diff.includes("rename to " + movedPath));
   const unknown = await rpc("tools/call", { name: "missing_tool", arguments: {} }, token);
   assert.equal(unknown.error?.code, -32602);
   console.log("[mcp-test] passed");

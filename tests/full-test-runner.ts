@@ -17,6 +17,7 @@ const runnerRoot = path.resolve("runtime", "fulltest-docker", "runner");
 const adminUsername = process.env.ADMIN_USERNAME ?? "admin";
 
 const commands: Command[] = [
+  { name: "MCP image attachments", args: ["tsx", "tests/mcp/image-upload-test.ts"] },
   { name: "checkout retry regression test", args: ["tsx", "tests/api/checkout-retry-test.ts"] },
   { name: "card refund regression test", args: ["tsx", "tests/api/card-refunds-test.ts"] },
   { name: "wallet regression test", args: ["tsx", "tests/api/wallet-test.ts"] },

@@ -170,3 +170,30 @@ test("creates, edits, versions, moves, restores, discards, and deletes notes", a
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page.getByText("The path is invalid.")).toBeVisible();
 });
+
+test("inserts an uploaded image at the selection and saves its Markdown", async ({ page, request }) => {
+  const account = await createActiveUser(request,"web-image");
+  await loginViaUi(page,account.username,account.password);
+  await createNoteInUi(page,"/image.md","Before placeholder after");
+  const markdown = "![chart](https://cdn.nodeimage.com/i/test.png)";
+  await page.route("https://cdn.nodeimage.com/**", route => route.fulfill({ contentType:"image/png", body:png }));
+  await page.route("**/api/images/file?*",async route => {
+    expect(route.request().headers()["content-type"]).toContain("multipart/form-data");
+    expect(route.request().postDataBuffer()?.includes(png)).toBe(true);
+    await route.fulfill({json:{data:{markdown,url:"https://cdn.nodeimage.com/i/test.png"}}});
+  });
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=","base64");
+  const editor = page.getByLabel("Markdown editor");
+  await editor.focus();
+  await editor.evaluate((el:HTMLTextAreaElement) => el.setSelectionRange(7,18));
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button",{name:"Insert image"}).click();
+  await (await chooser).setFiles({name:"chart.png",mimeType:"image/png",buffer:png});
+  await expect(editor).toHaveValue("Before "+markdown+" after");
+  await expect(page.locator(".markdown-preview img")).toHaveAttribute("alt","chart");
+  await page.getByRole("button",{name:"Save",exact:true}).click();
+  await expect(page.locator(".notice")).toHaveText("Saved");
+  await page.goto("/app");
+  await page.getByRole("button",{name:"image.md"}).click();
+  await expect(editor).toHaveValue("Before "+markdown+" after");
+});

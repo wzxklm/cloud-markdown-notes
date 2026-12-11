@@ -23,7 +23,10 @@ const contentTypes: Record<string, string> = {
   ".md": "text/markdown; charset=utf-8",
   ".map": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
-  ".txt": "text/plain; charset=utf-8"
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2"
 };
 
 const server = createServer((req, res) => {
@@ -99,6 +102,7 @@ function proxyToApi(req: IncomingMessage, res: ServerResponse, requestUrl: URL):
     res.end("Bad gateway.");
   });
 
+  res.once("close", () => proxyReq.destroy());
   req.pipe(proxyReq);
 }
 

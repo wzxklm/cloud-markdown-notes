@@ -5,6 +5,7 @@ import { apiSuccess } from "../shared/api";
 import { apiError } from "../shared/errors";
 import { ensureAdminUser, redactMcpUrl, registerAuthRoutes } from "./auth";
 import type { AppConfig } from "./config";
+import { registerImageUpload } from "./image-upload";
 import { registerContentRoutes } from "./content";
 import { getDatabase, type Database } from "./db";
 import { registerExtensionRoutes } from "./extensions";
@@ -107,6 +108,7 @@ export function buildApp(config: AppConfig, dependencies: AppDependencies = {}) 
       }
     };
   });
+  registerImageUpload(app, config, db);
   registerContentRoutes(app, config, db);
   registerVersionRoutes(app, config, db);
   registerExtensionRoutes(app, config, db);

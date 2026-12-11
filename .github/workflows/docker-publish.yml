@@ -18,6 +18,7 @@ on:
       - "docs/skills/cloud-notes-cli/SKILL.md"
       - "docs/connect-notes-mcp.md"
       - "scripts/**"
+      - "src/cli/**"
       - "src/server/**"
       - "src/shared/**"
       - "src/web/**"
